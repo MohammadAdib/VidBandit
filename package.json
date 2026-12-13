@@ -1,0 +1,20 @@
+{
+  "name": "vidbandit",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Frame-accurate local video player for grabbing clips and frames out of hours-long footage — nothing is uploaded",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "mediabunny": "^1.66.7"
+  },
+  "devDependencies": {
+    "typescript": "^7.0.2",
+    "vite": "^8.4.2",
+    "vite-plugin-pwa": "^2.0.0"
+  }
+}

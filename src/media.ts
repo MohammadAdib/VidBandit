@@ -1,0 +1,380 @@
+import {
+  ALL_FORMATS,
+  BlobSource,
+  BufferTarget,
+  CanvasSink,
+  Conversion,
+  ConversionCanceledError,
+  EncodedPacketSink,
+  Input,
+  MkvOutputFormat,
+  MovOutputFormat,
+  Mp4OutputFormat,
+  Output,
+  QUALITY_HIGH,
+  QUALITY_MEDIUM,
+  QUALITY_VERY_HIGH,
+  StreamTarget,
+  WebMOutputFormat,
+  canEncodeVideo,
+} from 'mediabunny'
+import type { InputAudioTrack, InputVideoTrack, OutputFormat, StreamTargetChunk } from 'mediabunny'
+
+// ------------------------------------------------------------------- probing
+export interface MediaInfo {
+  container: string
+  videoCodec: string
+  codecString: string | null
+  width: number
+  height: number
+  fps: number
+  /** First video timestamp; frame n starts at start + n / fps. */
+  start: number
+  duration: number | null
+  bitrate: number | null
+  /** Average seconds between key frames, sampled near the start. */
+  keyInterval: number | null
+  audio: { codec: string; channels: number; sampleRate: number } | null
+  canDecode: boolean
+}
+
+const VIDEO_NAMES: Record<string, string> = { avc: 'H.264', hevc: 'HEVC', vp9: 'VP9', av1: 'AV1', vp8: 'VP8', prores: 'ProRes' }
+const AUDIO_NAMES: Record<string, string> = {
+  aac: 'AAC', opus: 'Opus', mp3: 'MP3', vorbis: 'Vorbis', flac: 'FLAC', ac3: 'AC-3', eac3: 'E-AC-3',
+}
+const audioName = (c: string | null) => (c ? (AUDIO_NAMES[c] ?? (c.startsWith('pcm') ? 'PCM' : c.toUpperCase())) : 'Unknown')
+
+/** Snaps a measured rate to the broadcast rate it almost certainly is (29.97 = 30000/1001 and so on). */
+export function snapFps(r: number): number {
+  if (!isFinite(r) || r <= 0) return 30
+  const common = [24000 / 1001, 24, 25, 30000 / 1001, 30, 48000 / 1001, 48, 50, 60000 / 1001, 60, 90, 100, 120000 / 1001, 120, 144, 240]
+  // Nearest, not first: 30 and 29.97 are only 0.1% apart.
+  const best = common.reduce((a, c) => (Math.abs(r - c) < Math.abs(r - a) ? c : a))
+  if (Math.abs(r - best) / best < 0.004) return best
+  return Math.round(r * 1000) / 1000
+}
+
+/**
+ * A video file opened for random access. Mediabunny reads only the byte ranges it needs from the File, so a
+ * multi-hour recording costs a header parse, not a full read.
+ */
+export class Media {
+  readonly input: Input
+  readonly packets: EncodedPacketSink
+  private constructor(
+    readonly file: File,
+    input: Input,
+    readonly video: InputVideoTrack,
+    readonly audio: InputAudioTrack | null,
+    readonly info: MediaInfo,
+  ) {
+    this.input = input
+    this.packets = new EncodedPacketSink(video)
+  }
+
+  static async open(file: File): Promise<Media | null> {
+    const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS })
+    try {
+      if (!(await input.canRead())) return null
+      const video = await input.getPrimaryVideoTrack()
+      if (!video) return null
+      const audio = await input.getPrimaryAudioTrack()
+      const format = await input.getFormat()
+      const stats = await video.computePacketStats(240)
+      const start = await video.getFirstTimestamp()
+      const sink = new EncodedPacketSink(video)
+
+      // Key frame spacing decides whether instant exports need a lead-in and how thumbnails are fetched.
+      let keyInterval: number | null = null
+      try {
+        let k = await sink.getFirstKeyPacket({ metadataOnly: true })
+        const ts: number[] = []
+        for (let i = 0; k && i < 6; i++) {
+          ts.push(k.timestamp)
+          k = await sink.getNextKeyPacket(k, { metadataOnly: true })
+        }
+        if (ts.length > 1) keyInterval = (ts[ts.length - 1] - ts[0]) / (ts.length - 1)
+      } catch { /* not critical */ }
+
+      const codec = video.codec
+      const info: MediaInfo = {
+        container: format.name,
+        videoCodec: codec ? (VIDEO_NAMES[codec] ?? codec) : 'Unknown',
+        codecString: await video.getCodecParameterString().catch(() => null),
+        width: video.displayWidth,
+        height: video.displayHeight,
+        fps: snapFps(stats.averagePacketRate),
+        start,
+        duration: await input.getDurationFromMetadata().catch(() => null),
+        bitrate: isFinite(stats.averageBitrate) ? stats.averageBitrate : null,
+        keyInterval,
+        audio: audio ? { codec: audioName(audio.codec), channels: audio.numberOfChannels, sampleRate: audio.sampleRate } : null,
+        canDecode: await video.canDecode().catch(() => false),
+      }
+      return new Media(file, input, video, audio, info)
+    } catch (e) {
+      console.warn('Media probe failed', e)
+      input.dispose()
+      return null
+    }
+  }
+
+  /**
+   * Exact timestamps for a frame range, read from the packets themselves so an export starts on precisely the
+   * frame that was on screen, even for 29.97 fps or variable-frame-rate footage. `last` is inclusive.
+   */
+  async exactRange(first: number, last: number): Promise<{ start: number; end: number }> {
+    const { fps, start: t0 } = this.info
+    const mid = (n: number) => t0 + (n + 0.5) / fps
+    const a = await this.packets.getPacket(mid(first), { metadataOnly: true })
+    const b = await this.packets.getPacket(mid(last), { metadataOnly: true })
+    const start = a ? a.timestamp : t0 + first / fps
+    const end = b ? b.timestamp + (b.duration || 1 / fps) : t0 + (last + 1) / fps
+    return { start, end: Math.max(end, start + 1 / fps / 2) }
+  }
+
+  dispose() {
+    this.input.dispose()
+  }
+}
+
+// ------------------------------------------------------------------- thumbnails
+/**
+ * Decodes small timeline thumbnails with WebCodecs, off the <video> element. Zoomed out, only key frames are
+ * decoded (one packet each, very cheap); zoomed in, exact frames are decoded in one forward pass per GOP.
+ */
+export class Thumbnails {
+  private sink: CanvasSink
+  private cache = new Map<number, CanvasImageSource>()
+  /** Zoomed-out slots point at the key frame that stands in for them. */
+  private alias = new Map<number, number>()
+  private want: { frames: number[]; exact: boolean } | null = null
+  private running = false
+  private gen = 0
+  onReady: () => void = () => {}
+  readonly width: number
+
+  constructor(private media: Media, readonly height: number) {
+    const { width: w, height: h } = media.info
+    this.width = Math.max(8, Math.round((height * w) / Math.max(1, h)))
+    this.sink = new CanvasSink(media.video, { width: this.width, height, fit: 'cover' })
+  }
+
+  get(frame: number): CanvasImageSource | undefined {
+    const k = this.alias.get(frame)
+    return this.cache.get(k ?? frame)
+  }
+
+  /** Replaces the outstanding request; frames should be ordered by priority. */
+  request(frames: number[], exact: boolean) {
+    const missing = frames.filter((f) => !this.get(f))
+    this.want = missing.length ? { frames: missing, exact } : null
+    this.gen++
+    if (!this.running) void this.run()
+  }
+
+  private async run() {
+    this.running = true
+    try {
+      while (this.want) {
+        const { frames, exact } = this.want
+        this.want = null
+        const gen = this.gen
+        if (exact) await this.decodeExact(frames, gen)
+        else await this.decodeKeys(frames, gen)
+      }
+    } catch (e) {
+      console.warn('Thumbnail decode failed', e)
+    } finally {
+      this.running = false
+    }
+  }
+
+  private frameTime(f: number) {
+    return this.media.info.start + (f + 0.5) / this.media.info.fps
+  }
+
+  private async decodeKeys(frames: number[], gen: number) {
+    const { fps, start } = this.media.info
+    for (const f of frames) {
+      if (gen !== this.gen) return
+      if (this.get(f)) continue
+      const key = await this.media.packets.getKeyPacket(this.frameTime(f), { metadataOnly: true })
+      if (!key) continue
+      const kf = Math.max(0, Math.round((key.timestamp - start) * fps))
+      if (!this.cache.has(kf)) {
+        const c = await this.sink.getCanvas(key.timestamp)
+        if (!c) continue
+        this.put(kf, c.canvas as CanvasImageSource)
+      }
+      this.alias.set(f, kf)
+      this.onReady()
+    }
+  }
+
+  private async decodeExact(frames: number[], gen: number) {
+    const sorted = [...new Set(frames)].sort((a, b) => a - b)
+    let i = 0
+    let last = performance.now()
+    for await (const c of this.sink.canvasesAtTimestamps(sorted.map((f) => this.frameTime(f)))) {
+      if (gen !== this.gen) return
+      const f = sorted[i++]
+      if (c) this.put(f, c.canvas as CanvasImageSource)
+      // Batch repaints: a dense filmstrip can decode hundreds of frames a second.
+      if (performance.now() - last > 50) {
+        last = performance.now()
+        this.onReady()
+      }
+    }
+    this.onReady()
+  }
+
+  private put(frame: number, img: CanvasImageSource) {
+    this.cache.set(frame, img)
+    if (this.cache.size > 2500) {
+      // Map keeps insertion order, so the oldest entries go first.
+      const drop = [...this.cache.keys()].slice(0, 500)
+      for (const k of drop) this.cache.delete(k)
+      for (const [a, k] of this.alias) if (!this.cache.has(k)) this.alias.delete(a)
+    }
+  }
+
+  dispose() {
+    this.gen++
+    this.want = null
+    this.cache.clear()
+    this.alias.clear()
+  }
+}
+
+// ------------------------------------------------------------------- clip export
+export type ClipMode = 'copy' | 'encode'
+export type Container = 'auto' | 'mp4' | 'webm' | 'mov'
+export type ClipQuality = 'medium' | 'high' | 'max'
+
+export interface ClipJob {
+  start: number
+  end: number
+  audio: boolean
+  mode: ClipMode
+  container: Container
+  quality: ClipQuality
+  onProgress?: (p: number) => void
+}
+
+export interface ClipTarget {
+  /** Picks the output file once the container (and so the extension) is known. */
+  open(ext: string, mime: string): Promise<FileSystemWritableFileStream | null>
+}
+
+export interface ClipResult {
+  blob: Blob | null
+  bytes: number
+  ext: string
+  copied: boolean
+}
+
+function pickFormat(media: Media, container: Container, mode: ClipMode): OutputFormat {
+  if (container === 'mp4') return new Mp4OutputFormat()
+  if (container === 'mov') return new MovOutputFormat()
+  if (container === 'webm') return new WebMOutputFormat()
+  // Auto: keep the source codec in the most widely playable container that can hold it.
+  if (mode === 'encode') return new Mp4OutputFormat()
+  const codec = media.video.codec
+  const mp4 = new Mp4OutputFormat()
+  if (codec && mp4.getSupportedVideoCodecs().includes(codec)) return mp4
+  const webm = new WebMOutputFormat()
+  if (codec && webm.getSupportedVideoCodecs().includes(codec)) return webm
+  const mov = new MovOutputFormat()
+  if (codec && mov.getSupportedVideoCodecs().includes(codec)) return mov
+  return new MkvOutputFormat()
+}
+
+export class ClipExport {
+  private conversion: Conversion | null = null
+  private canceled = false
+
+  constructor(private media: Media, private job: ClipJob) {}
+
+  cancel() {
+    this.canceled = true
+    void this.conversion?.cancel()
+  }
+
+  async run(target: ClipTarget): Promise<ClipResult> {
+    const { media, job } = this
+    const baseFormat = pickFormat(media, job.container, job.mode)
+    const ext = baseFormat.fileExtension
+    const mime = baseFormat.mimeType
+    const writable = await target.open(ext, mime)
+    if (this.canceled) {
+      await writable?.abort().catch(() => {})
+      throw new ConversionCanceledError()
+    }
+
+    // Fresh format instance with the right fast-start mode for the target.
+    const format =
+      baseFormat instanceof Mp4OutputFormat
+        ? new Mp4OutputFormat({ fastStart: writable ? false : 'in-memory' })
+        : baseFormat instanceof MovOutputFormat
+          ? new MovOutputFormat({ fastStart: writable ? false : 'in-memory' })
+          : baseFormat
+    let bytes = 0
+    let buffer: BufferTarget | null = null
+    let tgt: StreamTarget | BufferTarget
+    if (writable) {
+      const counted = new WritableStream<StreamTargetChunk>({
+        write: (chunk) => {
+          bytes = Math.max(bytes, chunk.position + chunk.data.byteLength)
+          return writable.write({ type: 'write', data: chunk.data, position: chunk.position })
+        },
+        close: () => writable.close(),
+        abort: () => writable.abort(),
+      })
+      tgt = new StreamTarget(counted, { chunked: true, chunkSize: 4 * 1024 * 1024 })
+    } else {
+      tgt = buffer = new BufferTarget()
+    }
+
+    const output = new Output({ format, target: tgt })
+    const quality = job.quality === 'max' ? QUALITY_VERY_HIGH : job.quality === 'high' ? QUALITY_HIGH : QUALITY_MEDIUM
+
+    let videoCodec: 'avc' | 'vp9' | undefined
+    if (job.mode === 'encode') {
+      const want = format instanceof WebMOutputFormat ? 'vp9' : 'avc'
+      videoCodec = (await canEncodeVideo(want, { width: media.info.width, height: media.info.height })) ? want : undefined
+    }
+
+    const conversion = await Conversion.init({
+      input: media.input,
+      output,
+      tracks: 'primary',
+      trim: { start: job.start, end: job.end },
+      video: job.mode === 'encode' ? { forceTranscode: true, codec: videoCodec, quality } : {},
+      audio: job.audio ? (job.mode === 'encode' ? { forceTranscode: true, quality } : {}) : { discard: true },
+      // Instant mode copies packets untouched. MP4/MOV keep a short pre-roll from the previous key frame that an
+      // edit list hides, so playback still starts on the exact frame without any re-encode.
+      copy: job.mode === 'encode' ? false : { boundaryPolicy: 'expand' },
+      showWarnings: false,
+    })
+    this.conversion = conversion
+    if (!conversion.isValid) {
+      const why = conversion.discardedTracks.map((d) => `${d.track.type}: ${d.reason.replace(/_/g, ' ')}`).join(', ')
+      await output.cancel().catch(() => {})
+      throw new Error(`This clip can't be written${why ? ` (${why})` : ''}. Try Re-encode mode or another container.`)
+    }
+    const dur = Math.max(0.001, job.end - job.start)
+    conversion.onProgress = (_p, t) => job.onProgress?.(Math.min(1, Math.max(0, (t - job.start) / dur)))
+    if (this.canceled) await conversion.cancel()
+    await conversion.execute()
+
+    const copied = job.mode === 'copy'
+    if (buffer) {
+      const blob = new Blob([buffer.buffer!], { type: mime })
+      return { blob, bytes: blob.size, ext, copied }
+    }
+    return { blob: null, bytes, ext, copied }
+  }
+}
+
+export { ConversionCanceledError }
