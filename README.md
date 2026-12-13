@@ -7,13 +7,13 @@ A fast, installable (PWA) video player for grabbing frame-accurate clips and sti
 ## What it does
 
 - **Opens anything Chrome can play** (MP4, MOV, WebM, MKV · H.264, HEVC, AV1, VP9) by reference: only the bytes being shown are read. A 2-hour, 900 MB file opens in about a third of a second.
-- **Frame-accurate timeline**: zoom smoothly from the whole video down to single frames, around the playhead (or the pointer, with Shift), with a decoded filmstrip, an overview bar for long files, snapping, and a hover readout.
-- **Select by dragging** on the filmstrip. Unselect with the × on the selection, a click outside it, or `Esc`.
-- **Frame stepping**: `←` `→` step one frame; hold to scrub at a set rate (10 fps by default). Shift and Ctrl jump by seconds.
-- **One-click mute**: while the player is muted, clips export without the audio track.
-- **Instant clips**: the original packets are copied, with no re-encode and no quality loss, so a 5-second clip from the middle of a 2-hour file is written in ~35 ms. The clip starts on your exact In frame: a short lead-in back to the previous key frame is hidden by an MP4 edit list. **Re-encode** mode renders exactly your frames to H.264 on the GPU, for apps that ignore edit lists.
-- **Full-res stills**: PNG, JPEG or WebP in one keystroke, or copy the frame to the clipboard.
-- **Kept clips**: mark several ranges and export them all at once. Clips, In/Out and your position are remembered per file.
+- **Trim with two handles** at the ends of the timeline. Click one (or press `[` / `]`) and `←` `→` move it a frame at a time. Right-click the timeline to set the start or end at any point.
+- **Frame-accurate timeline**: zoom smoothly from the whole video down to single frames, around the playhead (or the pointer, with Shift). Middle-drag pans. Decoded filmstrip, a scrollbar along the bottom, snapping, and a hover readout.
+- **Frame stepping**: `←` `→` step one frame; hold to scrub at a set rate (10 fps by default).
+- **One-click mute**: while the player is muted, exports leave the sound out.
+- **Clips**: keep trims as clips, each with a thumbnail. Click one to zoom to it; click its start or end to nudge that edge frame by frame. Right-click to play, export or delete.
+- **Blur, pixelate and images**: drop boxes on the video, drag and resize them, for the whole video or just the trimmed part. The live preview is drawn by the same code that burns them into exports and stills.
+- **Original quality, always**: plain cuts copy the original packets with no re-encode (a 5-second clip from a 2-hour file is written in ~35 ms; an MP4 edit list hides the lead-in to the previous key frame). Clips with effects are re-encoded at full resolution, in the source codec where possible, at a bitrate above the original. Stills are full-resolution PNG.
 - **Save to a folder**: pick it once and every export lands there with no prompts (Chrome, Edge).
 - Works offline. Once installed it registers as an **Open with…** handler for video files.
 
@@ -22,23 +22,24 @@ A fast, installable (PWA) video player for grabbing frame-accurate clips and sti
 | | |
 | --- | --- |
 | `Space` / `K` | Play / pause |
-| Drag on the filmstrip | Select a clip (`Alt` disables snapping) |
-| `Esc`, or click outside it | Unselect |
 | `←` `→` (hold) | Step a frame (scrub) |
-| `Shift` / `Ctrl` + `←` `→` | Jump 1 s / 10 s |
-| `↑` `↓` | Previous / next marker |
-| `I` `O` | Start / end the selection at the playhead (`Shift` goes to it) |
-| `E` / `Shift+E` | Export clip / all kept clips |
-| `C` | Keep selection as a clip |
+| `[` `]`, then `←` `→` | Pick the start / end handle and move it a frame |
+| `I` `O` | Start / end at the playhead |
+| Drag on the filmstrip | Trim to a new range (`Alt` disables snapping) |
+| `Esc` | Let go, then reset to the whole video |
+| `E` / `Shift+E` | Export / export all clips |
+| `C` | Keep the trim as a clip |
+| `B` | Add a blur |
 | `S` / `Shift+S` | Save frame / copy frame |
-| `M` | Mute (clips export silent) |
+| `M` | Mute (exports too) |
 | `J` `L` | Shuttle back / forward |
 | Scroll, pinch, `+` `−` | Zoom at the playhead |
 | `Shift` + scroll | Zoom at the pointer |
-| Swipe sideways, `Alt` + scroll | Pan |
-| `\` `Z` | Show whole video / zoom to selection |
+| Middle-drag, `Alt` + scroll | Pan |
+| `\` `Z` | Show whole video / zoom to the trim |
+| Right-click | Clip, effect and timeline options |
 
-Press <kbd>?</kbd> in the app for the full list. Export mode, frame format, save folder and scrub rate are under **Settings** in the side panel.
+Press <kbd>?</kbd> in the app for the full list.
 
 ## Develop
 

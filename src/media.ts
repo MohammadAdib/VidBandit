@@ -11,14 +11,11 @@ import {
   MovOutputFormat,
   Mp4OutputFormat,
   Output,
-  QUALITY_HIGH,
-  QUALITY_MEDIUM,
-  QUALITY_VERY_HIGH,
   StreamTarget,
   WebMOutputFormat,
   canEncodeVideo,
 } from 'mediabunny'
-import type { InputAudioTrack, InputVideoTrack, OutputFormat, StreamTargetChunk } from 'mediabunny'
+import type { InputAudioTrack, InputVideoTrack, OutputFormat, StreamTargetChunk, VideoCodec, VideoSample } from 'mediabunny'
 
 // ------------------------------------------------------------------- probing
 export interface MediaInfo {
@@ -198,6 +195,16 @@ export class Thumbnails {
     }
   }
 
+  /** One frame for a clip card. */
+  async still(frame: number): Promise<CanvasImageSource | null> {
+    const own = this.cache.get(frame)
+    if (own) return own
+    const c = await this.sink.getCanvas(this.frameTime(frame)).catch(() => null)
+    if (!c) return null
+    this.put(frame, c.canvas as CanvasImageSource)
+    return c.canvas as CanvasImageSource
+  }
+
   private frameTime(f: number) {
     return this.media.info.start + (f + 0.5) / this.media.info.fps
   }
@@ -281,17 +288,12 @@ export class Thumbnails {
 }
 
 // ------------------------------------------------------------------- clip export
-export type ClipMode = 'copy' | 'encode'
-export type Container = 'auto' | 'mp4' | 'webm' | 'mov'
-export type ClipQuality = 'medium' | 'high' | 'max'
-
 export interface ClipJob {
   start: number
   end: number
   audio: boolean
-  mode: ClipMode
-  container: Container
-  quality: ClipQuality
+  /** Burns effects into each frame. Without it the clip is a straight copy of the original packets. */
+  process?: (sample: VideoSample) => CanvasImageSource
   onProgress?: (p: number) => void
 }
 
@@ -307,12 +309,8 @@ export interface ClipResult {
   copied: boolean
 }
 
-function pickFormat(media: Media, container: Container, mode: ClipMode): OutputFormat {
-  if (container === 'mp4') return new Mp4OutputFormat()
-  if (container === 'mov') return new MovOutputFormat()
-  if (container === 'webm') return new WebMOutputFormat()
-  // Auto: keep the source codec in the most widely playable container that can hold it.
-  if (mode === 'encode') return new Mp4OutputFormat()
+/** Keeps the source codec in the most widely playable container that can hold it. */
+function copyFormat(media: Media): OutputFormat {
   const codec = media.video.codec
   const mp4 = new Mp4OutputFormat()
   if (codec && mp4.getSupportedVideoCodecs().includes(codec)) return mp4
@@ -321,6 +319,23 @@ function pickFormat(media: Media, container: Container, mode: ClipMode): OutputF
   const mov = new MovOutputFormat()
   if (codec && mov.getSupportedVideoCodecs().includes(codec)) return mov
   return new MkvOutputFormat()
+}
+
+/**
+ * Re-encoding settings that don't cost quality: full resolution, the source's codec where the browser can encode it,
+ * and a bitrate well above the original's.
+ */
+async function renderTarget(media: Media) {
+  const { width, height, fps, bitrate: src } = media.info
+  const bitrate = Math.round(Math.min(200e6, Math.max(6e6, (src ?? 0) * 1.6, width * height * fps * 0.16)))
+  const mp4 = new Mp4OutputFormat().getSupportedVideoCodecs()
+  const order = [media.video.codec, 'avc', 'hevc', 'vp9', 'av1'].filter((c, i, a): c is VideoCodec => !!c && a.indexOf(c) === i && mp4.includes(c as VideoCodec))
+  for (const codec of order) {
+    for (const b of [bitrate, Math.round(bitrate * 0.6)]) {
+      if (await canEncodeVideo(codec, { width, height, bitrate: b }).catch(() => false)) return { codec, bitrate: b }
+    }
+  }
+  throw new Error(`This browser can't encode ${width}×${height} video, so effects can't be burned in here. Try Chrome or Edge.`)
 }
 
 export class ClipExport {
@@ -336,7 +351,8 @@ export class ClipExport {
 
   async run(target: ClipTarget): Promise<ClipResult> {
     const { media, job } = this
-    const baseFormat = pickFormat(media, job.container, job.mode)
+    const render = job.process ? await renderTarget(media) : null
+    const baseFormat = render ? new Mp4OutputFormat() : copyFormat(media)
     const ext = baseFormat.fileExtension
     const mime = baseFormat.mimeType
     const writable = await target.open(ext, mime)
@@ -370,38 +386,33 @@ export class ClipExport {
     }
 
     const output = new Output({ format, target: tgt })
-    const quality = job.quality === 'max' ? QUALITY_VERY_HIGH : job.quality === 'high' ? QUALITY_HIGH : QUALITY_MEDIUM
-
-    let videoCodec: 'avc' | 'vp9' | undefined
-    if (job.mode === 'encode') {
-      const want = format instanceof WebMOutputFormat ? 'vp9' : 'avc'
-      videoCodec = (await canEncodeVideo(want, { width: media.info.width, height: media.info.height })) ? want : undefined
-    }
-
+    const { width, height } = media.info
     const conversion = await Conversion.init({
       input: media.input,
       output,
       tracks: 'primary',
       trim: { start: job.start, end: job.end },
-      video: job.mode === 'encode' ? { forceTranscode: true, codec: videoCodec, quality } : {},
-      audio: job.audio ? (job.mode === 'encode' ? { forceTranscode: true, quality } : {}) : { discard: true },
-      // Instant mode copies packets untouched. MP4/MOV keep a short pre-roll from the previous key frame that an
-      // edit list hides, so playback still starts on the exact frame without any re-encode.
-      copy: job.mode === 'encode' ? false : { boundaryPolicy: 'expand' },
+      video: render
+        ? { process: job.process, processedWidth: width, processedHeight: height, codec: render.codec, bitrate: render.bitrate, forceTranscode: true }
+        : {},
+      // Sound is always copied untouched when there is any.
+      audio: job.audio ? {} : { discard: true },
+      // Copies keep the original packets: MP4/MOV get a short pre-roll from the previous key frame that an edit list
+      // hides, so playback still starts on the exact frame.
+      copy: { boundaryPolicy: 'expand' },
       showWarnings: false,
     })
     this.conversion = conversion
     if (!conversion.isValid) {
       const why = conversion.discardedTracks.map((d) => `${d.track.type}: ${d.reason.replace(/_/g, ' ')}`).join(', ')
       await output.cancel().catch(() => {})
-      throw new Error(`This clip can't be written${why ? ` (${why})` : ''}. Try Re-encode mode or another container.`)
+      throw new Error(`This clip can't be written${why ? ` (${why})` : ''}.`)
     }
-    const dur = Math.max(0.001, job.end - job.start)
-    conversion.onProgress = (_p, t) => job.onProgress?.(Math.min(1, Math.max(0, (t - job.start) / dur)))
+    conversion.onProgress = (p) => job.onProgress?.(p)
     if (this.canceled) await conversion.cancel()
     await conversion.execute()
 
-    const copied = job.mode === 'copy'
+    const copied = !render
     if (buffer) {
       const blob = new Blob([buffer.buffer!], { type: mime })
       return { blob, bytes: blob.size, ext, copied }

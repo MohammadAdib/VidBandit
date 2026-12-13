@@ -4,11 +4,14 @@ import { ClipExport, ConversionCanceledError, Media, Thumbnails } from './media'
 import type { ClipTarget } from './media'
 import { Player } from './player'
 import { Timeline } from './timeline'
-import type { Clip, Range } from './timeline'
-import { DEFAULTS, loadFileState, loadFolder, loadSettings, saveFileState, saveFolder, saveSettings } from './store'
+import type { Clip, ContextInfo, Handle, Range } from './timeline'
+import { DEFAULTS, deleteImage, loadFileState, loadFolder, loadImage, loadSettings, saveFileState, saveFolder, saveImage, saveSettings } from './store'
 import type { Settings } from './store'
 import { clock, fmtBytes, formatFrame, formatLength, stamp, timecode } from './time'
 import { createDemoVideo } from './demo'
+import { FxFrames, activeAt, renderStill, touching } from './effects'
+import type { Effect, Images } from './effects'
+import { FxLayer } from './fxlayer'
 
 // Updates never reload on their own: with nothing open they apply at once, otherwise the user picks when.
 // An update that's put off installs by itself the next time the app is opened.
@@ -36,7 +39,12 @@ function h<K extends keyof HTMLElementTagNameMap>(tag: K, attrs: Attrs = {}, ...
     if (k.startsWith('on')) el.addEventListener(k.slice(2), v)
     else if (k === 'class') el.className = v
     else if (k === 'html') el.innerHTML = v
-    else if (k === 'style' && typeof v === 'object') Object.assign(el.style, v)
+    else if (k === 'style' && typeof v === 'object') {
+      for (const [p, val] of Object.entries(v)) {
+        if (p.startsWith('--')) el.style.setProperty(p, String(val))
+        else (el.style as unknown as Record<string, string>)[p] = String(val)
+      }
+    }
     else el.setAttribute(k, v === true ? '' : v)
   }
   for (const c of kids) if (c != null && c !== false) el.append(c)
@@ -49,8 +57,7 @@ const ICON: Record<string, string> = {
   export: '<path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M4 20h16"/>',
   camera: '<path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/>',
   full: '<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>',
-  sliders: '<path d="M4 6h9m4 0h3M4 12h3m4 0h9M4 18h11m4 0h1M15 4v4M9 10v4M17 16v4"/>',
-  info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/>',
+  gear: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>',
   install: '<path d="M12 3v12m0 0 4-4m-4 4-4-4M5 21h14"/>',
   help: '<circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6v.6M12 17h.01"/>',
   play: '<path d="M7 4.5v15l12.5-7.5z"/>',
@@ -58,19 +65,21 @@ const ICON: Record<string, string> = {
   close: '<path d="M6 6l12 12M18 6 6 18"/>',
   back: '<path d="M18 6v12l-8.5-6zM6 6v12"/>',
   fwd: '<path d="M6 6v12l8.5-6zM18 6v12"/>',
-  scissors: '<circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><path d="M8 7.5 20 17M8 16.5 20 7"/>',
   vol: '<path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z"/><path d="M15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11"/>',
   mute: '<path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z"/><path d="m16 9.5 5 5m0-5-5 5"/>',
   keep: '<path d="M7 4h10v16l-5-3.5L7 20z"/>',
   trash: '<path d="M4 7h16M9 7V4.5h6V7M6.5 7l1 13h9l1-13"/>',
-  zoomIn: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="m20 20-4.8-4.8M10.5 7.5v6M7.5 10.5h6"/>',
-  zoomOut: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="m20 20-4.8-4.8M7.5 10.5h6"/>',
   fitW: '<path d="M3 5v14M21 5v14M7 12h10M7 12l3-3M7 12l3 3M17 12l-3-3M17 12l-3 3"/>',
   film: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 9h4M3 15h4M17 9h4M17 15h4"/>',
   copy: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5.5A1.5 1.5 0 0 0 14.5 4h-9A1.5 1.5 0 0 0 4 5.5v9A1.5 1.5 0 0 0 5.5 16H8"/>',
   playRange: '<path d="M4 5v14M20 5v14M8.5 8v8l7-4z"/>',
-  clear: '<path d="M5 12h14"/>',
-  gauge: '<path d="M4.5 16.5a8.5 8.5 0 1 1 15 0"/><path d="m12 13 4-4.5"/>',
+  blur: '<path d="M12 3.5c3.2 4 6 7.2 6 10.5a6 6 0 0 1-12 0c0-3.3 2.8-6.5 6-10.5z"/><path d="M9.5 14.5a2.5 2.5 0 0 0 2.5 2.5"/>',
+  pixel: '<path d="M4 4h5v5H4zM9 9h6v6H9zM15 4h5v5h-5zM4 15h5v5H4zM15 15h5v5h-5z"/>',
+  image: '<rect x="3.5" y="5" width="17" height="14" rx="2"/><circle cx="9" cy="10" r="1.8"/><path d="m20.5 16-5-5-8 8"/>',
+  rect: '<rect x="4" y="6" width="16" height="12" rx="1.5"/>',
+  ellipse: '<ellipse cx="12" cy="12" rx="8.5" ry="6.5"/>',
+  check: '<path d="m5 12.5 4.5 4.5L19 7.5"/>',
+  pen: '<path d="M4 20h4L19 9l-4-4L4 16z"/>',
 }
 const icon = (n: string) => `<svg viewBox="0 0 24 24">${ICON[n]}</svg>`
 const LOGO = $('.hero-logo')!.innerHTML
@@ -83,6 +92,9 @@ const HOLD_DELAY = 250
 const JUMP = 1
 const BIG_JUMP = 10
 const VIDEO_EXT = /\.(mp4|m4v|mov|webm|mkv|ogv|3gp|avi|ts|mts|m2ts)$/i
+const IMAGE_EXT = /\.(png|jpe?g|webp|gif|svg|avif|bmp)$/i
+const clamp = (v: number, a: number, b: number) => Math.max(a, Math.min(b, v))
+const uid = () => crypto.randomUUID()
 
 // ------------------------------------------------------------------- state
 const s: Settings = loadSettings()
@@ -90,21 +102,27 @@ let file: File | null = null
 let media: Media | null = null
 let thumbs: Thumbnails | null = null
 let objectUrl = ''
+/** Trim fences; null means the video's own start or end. */
 let inPt: number | null = null
 let outPt: number | null = null
+/** The clip whose edges the fences are editing, if one was picked. */
+let linked: string | null = null
 let clips: Clip[] = []
+let effects: Effect[] = []
+const images: Images = new Map()
 let outDir: FileSystemDirectoryHandle | null = null
 
-const selection = (): Range | null => {
-  if (inPt == null && outPt == null) return null
-  const a = inPt ?? 0
-  const b = outPt ?? player.lastFrame
+const trim = (): Range => {
+  const last = player.lastFrame
+  const a = clamp(inPt ?? 0, 0, last)
+  const b = clamp(outPt ?? last, 0, last)
   return { first: Math.min(a, b), last: Math.max(a, b) }
 }
-const activeClip = () => {
-  const r = selection()
-  return r ? (clips.find((c) => c.first === r.first && c.last === r.last) ?? null) : null
+const isTrimmed = () => {
+  const t = trim()
+  return t.first > 0 || t.last < player.lastFrame
 }
+const linkedClip = () => (linked ? (clips.find((c) => c.id === linked) ?? null) : null)
 
 const syncers: (() => void)[] = []
 const sync = () => syncers.forEach((f) => f())
@@ -153,8 +171,8 @@ function seg<K extends keyof Settings>(label: string | null, key: K, opts: [Sett
   return h('div', { class: col ? 'ctl col' : 'ctl' }, col ? h('div', { class: 'head' }, h('label', {}, label)) : h('label', {}, label), wrap)
 }
 
-const group = (title: string | Node, ...kids: (Node | null | false)[]) =>
-  h('div', { class: 'group' }, typeof title === 'string' ? h('h5', {}, title) : title, ...kids)
+const group = (title: string | Node | null, ...kids: (Node | null | false)[]) =>
+  h('div', { class: 'group' }, title == null ? null : typeof title === 'string' ? h('h5', {}, title) : title, ...kids)
 
 const btn = (name: string, title: string, onclick: (e: MouseEvent) => void, cls = '') =>
   h('button', { class: `btn icon ${cls}`, title, 'aria-label': title, html: icon(name), onclick })
@@ -165,8 +183,29 @@ const osd = h('div', { class: 'osd glass' })
 const flashEl = h('div', { class: 'frame-flash' })
 const playerEl = h('div', { class: 'player needs-media' }, video, flashEl, osd)
 const player = new Player(video)
-video.addEventListener('click', () => player.toggle())
+const fx = new FxLayer(playerEl, video, () => ({ list: effects, frame: player.frame, images }))
+video.addEventListener('click', () => {
+  // With an effect picked, a click on the picture just lets go of it.
+  if (fx.selected) return fx.select(null)
+  player.toggle()
+})
 video.addEventListener('dblclick', () => toggleFullscreen())
+video.addEventListener('contextmenu', (e) => {
+  e.preventDefault()
+  if (!file || !video.videoWidth) return
+  const r = video.getBoundingClientRect()
+  const sc = Math.min(r.width / video.videoWidth, r.height / video.videoHeight)
+  const ox = r.left + (r.width - video.videoWidth * sc) / 2
+  const oy = r.top + (r.height - video.videoHeight * sc) / 2
+  const at = { x: clamp((e.clientX - ox) / (video.videoWidth * sc), 0, 1), y: clamp((e.clientY - oy) / (video.videoHeight * sc), 0, 1) }
+  showMenu(e.clientX, e.clientY, [
+    { label: 'Blur here', icon: 'blur', hint: 'B', run: () => addBlur(at) },
+    { label: 'Add an image or logo…', icon: 'image', run: () => imageInput.click() },
+    '-',
+    { label: 'Save frame', icon: 'camera', hint: 'S', run: () => saveStill() },
+    { label: 'Copy frame', icon: 'copy', hint: 'Shift+S', run: () => saveStill(true) },
+  ])
+})
 
 let osdTimer = 0
 function flashOsd(text: string, ic?: string) {
@@ -191,8 +230,8 @@ const tl = new Timeline(
     get frame() {
       return player.frame
     },
-    get selection() {
-      return selection()
+    get trim() {
+      return trim()
     },
     get clips() {
       return clips
@@ -211,21 +250,21 @@ const tl = new Timeline(
   },
   {
     seek: (f) => player.seek(f),
-    select: (r, preview, done) => {
-      inPt = r?.first ?? null
-      outPt = r?.last ?? null
+    trim: (r, preview, done) => {
+      // Dragging a fence (or a picked clip's edge) edits that clip too; drawing a new range starts fresh.
+      setTrim(r.first, r.last, { keepLink: !!tl.activeHandle, done })
       if (preview != null) player.seek(preview)
-      syncSelection()
-      if (done) persist()
     },
+    handle: () => syncTrim(),
     clip: (c, open) => {
       selectClip(c)
       if (open) player.playRangeFrames(c.first, c.last, true)
     },
+    context: (info) => timelineMenu(info),
   },
 )
 tl.onView = () => syncZoom()
-if (import.meta.env.DEV) Object.assign(window, { __tl: tl, __player: player })
+if (import.meta.env.DEV) Object.assign(window, { __tl: tl, __player: player, __fx: fx })
 
 // ------------------------------------------------------------------- topbar
 const fileInput = h('input', { type: 'file', accept: 'video/*,.mkv,.mov,.m4v', hidden: true }) as HTMLInputElement
@@ -233,17 +272,23 @@ fileInput.addEventListener('change', () => {
   if (fileInput.files?.[0]) openFile(fileInput.files[0])
   fileInput.value = ''
 })
+const imageInput = h('input', { type: 'file', accept: 'image/*', hidden: true }) as HTMLInputElement
+imageInput.addEventListener('change', () => {
+  if (imageInput.files?.[0]) void addImage(imageInput.files[0])
+  imageInput.value = ''
+})
 
 const titleEl = h('span', { class: 'title' }, 'VidBandit')
 const badgeEl = h('button', { class: 'badge', title: 'Video info (D)', onclick: () => toggleStats() })
 
-document.addEventListener('click', (e) => {
-  if (!speedMenu.contains(e.target as Node)) speedMenu.classList.remove('open')
-})
-
 const installBtn = btn('install', 'Install app', () => installPrompt?.prompt(), 'hide-sm')
 installBtn.hidden = true
-const panelBtn = btn('sliders', 'Clips & settings (H)', () => togglePanel(), 'needs-media')
+const clipsBtn = btn('film', 'Clips & effects (H)', () => togglePanel(), 'needs-media')
+const settingsBtn = btn('gear', 'Settings', (e) => {
+  e.stopPropagation()
+  toggleSettings()
+})
+const exportBtn = h('button', { class: 'btn primary needs-media', html: icon('export') + '<span class="hide-sm">Export</span>', onclick: () => exportTrim() })
 
 const topbar = h(
   'header',
@@ -255,15 +300,79 @@ const topbar = h(
     { class: 'toolbar glass' },
     btn('open', 'Open video (Ctrl+O)', () => fileInput.click()),
     installBtn,
+    h('span', { class: 'sep needs-media' }),
+    h('button', { class: 'btn tool needs-media', title: 'Blur or pixelate part of the picture (B)', html: icon('blur') + '<span class="hide-md">Blur</span>', onclick: () => addBlur() }),
+    h('button', { class: 'btn tool needs-media', title: 'Put an image or logo on the video', html: icon('image') + '<span class="hide-md">Image</span>', onclick: () => imageInput.click() }),
+    clipsBtn,
+    h('span', { class: 'sep' }),
     btn('help', 'Shortcuts (?)', () => help.classList.add('show'), 'hide-sm'),
     btn('full', 'Fullscreen (F)', () => toggleFullscreen(), 'hide-sm'),
-    panelBtn,
+    settingsBtn,
+    h('span', { class: 'sep needs-media' }),
+    exportBtn,
   ),
 )
+syncers.push(() => {
+  const t = trim()
+  exportBtn.title = `${isTrimmed() ? `Export the trimmed part (${formatLength(t.last - t.first + 1, player.fps)})` : 'Export the whole video'} · E`
+})
 
 function toggleFullscreen() {
   if (document.fullscreenElement) void document.exitFullscreen()
   else void document.documentElement.requestFullscreen()
+}
+
+// ------------------------------------------------------------------- settings window
+const folderRow = h('div', { class: 'folder' })
+syncers.push(() => {
+  const useFolder = s.saveTo === 'folder' && outDir
+  folderRow.replaceChildren(
+    h('span', { class: 'ic', html: icon(useFolder ? 'open' : 'install') }),
+    h('span', { class: 'name' }, useFolder ? outDir!.name : 'Browser downloads'),
+    h('button', { class: 'btn', onclick: () => pickFolder() }, useFolder ? 'Change' : 'Pick folder'),
+    useFolder ? h('button', { class: 'btn', title: 'Back to downloads', onclick: () => set({ saveTo: 'downloads' }) }, 'Reset') : '',
+  )
+})
+const canPickFolder = 'showDirectoryPicker' in window
+const settingsPop = h(
+  'div',
+  { class: 'pop glass', onclick: (e: MouseEvent) => e.stopPropagation() },
+  h('div', { class: 'pop-head' }, h('h3', {}, 'Settings'), btn('close', 'Close', () => toggleSettings(false))),
+  h(
+    'div',
+    { class: 'pop-body' },
+    group(
+      'Save to',
+      folderRow,
+      h(
+        'p',
+        { class: 'note' },
+        canPickFolder
+          ? 'Pick a folder once and every clip and frame lands there instantly, with no download prompts.'
+          : 'This browser saves to Downloads. Chrome and Edge can also write straight into a folder.',
+      ),
+    ),
+    group(
+      'Playback',
+      slider('Hold ← → to scrub at', 'scrubFps', 1, 60, 1, (v) => `${v} fps`),
+      slider('Volume', 'volume', 0, 1, 0.01, (v) => `${Math.round(v * 100)}%`),
+      seg('Time display', 'timeFormat', [['timecode', 'Timecode'], ['clock', 'Seconds'], ['frames', 'Frames']], true),
+      toggle('Filmstrip thumbnails', 'thumbnails'),
+    ),
+    group(
+      'Quality',
+      h(
+        'p',
+        { class: 'note' },
+        'Exports always keep the original quality. Plain cuts copy the original video untouched, in a blink. Clips with blur or images are re-encoded at full resolution and a higher bitrate than the original. Frames save as lossless PNG.',
+      ),
+    ),
+  ),
+)
+function toggleSettings(force?: boolean) {
+  const open = force ?? !settingsPop.classList.contains('open')
+  settingsPop.classList.toggle('open', open)
+  settingsBtn.classList.toggle('on', open)
 }
 
 // ------------------------------------------------------------------- info card
@@ -303,23 +412,25 @@ const tcCur = h('span', { class: 'cur' })
 const tcDur = h('span', { class: 'dur w2' })
 const tcFno = h('span', { class: 'fno w1' })
 
-// The selection, and the ways out of it. Replaced by a hint while nothing is selected.
-const selIn = h('button', { class: 'sel-t', title: 'Go to start (Shift+I)', onclick: () => goIn() })
-const selOut = h('button', { class: 'sel-t', title: 'Go to end (Shift+O)', onclick: () => goOut() })
-const selLen = h('span', { class: 'sel-len' })
-const sel = h(
+// The trim, and the ways to adjust it. A hint stands in while the whole video is in.
+const trimIn = h('button', { class: 'sel-t', title: 'Pick the start, then ← → move it a frame at a time ([)', onclick: () => pickHandle('in') })
+const trimOut = h('button', { class: 'sel-t', title: 'Pick the end, then ← → move it a frame at a time (])', onclick: () => pickHandle('out') })
+const trimLen = h('span', { class: 'sel-len' })
+const trimName = h('span', { class: 'sel-name' })
+const keepBtn = btn('keep', 'Keep as a clip (C)', () => keepClip())
+const trimChip = h(
   'div',
   { class: 'sel' },
-  btn('playRange', 'Play selection on a loop (P)', () => playSelection()),
-  h('span', { class: 'sel-times' }, selIn, h('span', { class: 'arrow' }, '→'), selOut),
-  selLen,
-  btn('keep', 'Keep it in the Clips list for later (C)', () => keepClip()),
-  btn('close', 'Unselect (Esc, or click outside it)', () => clearSelection(), 'sel-x'),
+  btn('playRange', 'Play the trimmed part on a loop (P)', () => playTrim()),
+  trimName,
+  h('span', { class: 'sel-times' }, trimIn, h('span', { class: 'arrow' }, '→'), trimOut),
+  trimLen,
+  keepBtn,
+  btn('close', 'Reset to the whole video (Esc)', () => resetTrim(), 'sel-x'),
 )
-const hint = h('div', { class: 'hint' }, h('b', {}, 'Drag'), ' on the filmstrip to select a clip', h('span', { class: 'w1' }, ' · ', h('b', {}, 'scroll'), ' to zoom'))
+const hint = h('div', { class: 'hint' }, h('b', {}, 'Drag the handles'), ' at the ends of the timeline to trim', h('span', { class: 'w1' }, ' · ', h('b', {}, 'I'), ' / ', h('b', {}, 'O'), ' at the playhead'))
 
-const clipBtn = h('button', { class: 'btn primary', onclick: () => exportSelection() })
-const frameBtn = h('button', { class: 'btn', title: 'Save this frame (S) · Shift+S copies it', html: icon('camera') + '<span class="w2">Frame</span>', onclick: () => saveStill() })
+const frameBtn = h('button', { class: 'btn', title: 'Save this frame as PNG (S) · Shift+S copies it', html: icon('camera') + '<span class="w2">Frame</span>', onclick: () => saveStill() })
 const muteBtn = h('button', { class: 'btn mute', onclick: () => toggleMute() })
 const speedBtn = h('button', { class: 'btn txt', title: 'Playback speed (< >)' })
 const speedMenu = h(
@@ -338,11 +449,10 @@ const transport = h(
   'div',
   { class: 'transport' },
   playBtn,
-  btn('back', 'Previous frame (←, hold to scrub)', () => player.step(-1)),
-  btn('fwd', 'Next frame (→, hold to scrub)', () => player.step(1)),
+  btn('back', 'Previous frame (←, hold to scrub)', () => player.step(-1), 'step'),
+  btn('fwd', 'Next frame (→, hold to scrub)', () => player.step(1), 'step'),
   h('div', { class: 'tc' }, tcCur, tcDur, tcFno),
-  h('div', { class: 'mid' }, sel, hint),
-  clipBtn,
+  h('div', { class: 'mid' }, trimChip, hint),
   frameBtn,
   h('span', { class: 'sep' }),
   muteBtn,
@@ -362,19 +472,23 @@ function syncTime() {
 function syncPlay() {
   playBtn.innerHTML = icon(player.playing && !player.holding ? 'pause' : 'play')
 }
-function syncSelection() {
-  const r = selection()
-  sel.hidden = !r
-  hint.hidden = !!r
-  if (r) {
-    selIn.textContent = fmtF(r.first)
-    selOut.textContent = fmtF(r.last)
-    selLen.textContent = formatLength(r.last - r.first + 1, player.fps)
+function syncTrim() {
+  const t = trim()
+  const on = isTrimmed()
+  trimChip.hidden = !on
+  hint.hidden = on
+  if (on) {
+    trimIn.textContent = fmtF(t.first)
+    trimOut.textContent = fmtF(t.last)
+    trimLen.textContent = formatLength(t.last - t.first + 1, player.fps)
+    const c = linkedClip()
+    trimName.textContent = c?.name ?? ''
+    trimName.hidden = !c
+    trimName.style.setProperty('--c', c?.color ?? '')
+    keepBtn.hidden = !!c
   }
-  const audio = clipHasAudio()
-  clipBtn.innerHTML = icon('scissors') + '<span>Export clip</span>' + (audio ? '' : '<span class="badge-mute">MUTED</span>')
-  clipBtn.title = r ? `Export the selection (E)${audio ? '' : ', without audio'}` : 'Select a range first: drag on the filmstrip'
-  clipBtn.toggleAttribute('disabled', !r || !media)
+  trimIn.classList.toggle('on', tl.activeHandle === 'in')
+  trimOut.classList.toggle('on', tl.activeHandle === 'out')
   tl.invalidate()
   renderClipActive()
   sync()
@@ -389,7 +503,7 @@ function syncZoom() {
 syncers.push(() => {
   muteBtn.innerHTML = icon(s.muted ? 'mute' : 'vol') + `<span class="hide-sm">${s.muted ? 'Muted' : 'Sound'}</span>`
   muteBtn.classList.toggle('muted', s.muted)
-  muteBtn.title = s.muted ? 'Unmute (M) — clips export without audio' : 'Mute (M) — muted clips export without audio'
+  muteBtn.title = s.muted ? 'Unmute (M)' : 'Mute (M): exports leave the sound out too'
   speedBtn.textContent = `${s.rate}×`
   speedMenu.querySelectorAll<HTMLElement>('button').forEach((b) => b.classList.toggle('active', +b.dataset.v! === s.rate))
   syncTime()
@@ -399,42 +513,126 @@ player.onFrame = () => {
   syncTime()
   tl.follow(player.frame, player.playing)
   tl.invalidate()
+  fx.render()
   persist()
 }
 player.onPlayState = () => syncPlay()
 
-// ------------------------------------------------------------------- panel: clips
+// ------------------------------------------------------------------- effect inspector (floats over the video)
+const fxStyle = h('div', { class: 'seg' })
+const fxShape = h('div', { class: 'seg' })
+const fxScope = h('div', { class: 'seg' })
+const fxRange = h('span', { class: 'fx-range' })
+const fxAmount = h('input', { type: 'range', min: 0, max: 1, step: 0.01 }) as HTMLInputElement
+const fxAmountLabel = h('label', {})
+const fxBar = h(
+  'div',
+  { class: 'fx-bar glass', onclick: (e: MouseEvent) => e.stopPropagation() },
+  fxStyle,
+  fxShape,
+  h('div', { class: 'fx-amount' }, fxAmountLabel, fxAmount),
+  h('span', { class: 'sep' }),
+  fxScope,
+  fxRange,
+  h('span', { class: 'sep' }),
+  btn('trash', 'Delete (Del)', () => {
+    const e = selectedEffect()
+    if (e) deleteEffect(e)
+  }),
+  btn('check', 'Done (Esc)', () => fx.select(null)),
+)
+playerEl.append(fxBar)
+const selectedEffect = () => (fx.selected ? (effects.find((e) => e.id === fx.selected) ?? null) : null)
+const segBtns = (wrap: HTMLElement, items: [string, string, string, boolean, () => void][]) =>
+  wrap.replaceChildren(...items.map(([ic, text, title, active, run]) => h('button', { class: active ? 'active' : '', title, html: (ic ? icon(ic) : '') + text, onclick: run })))
+function syncFxBar() {
+  const e = selectedEffect()
+  fxBar.classList.toggle('show', !!e)
+  renderEffects()
+  if (!e) return
+  const blur = e.kind === 'blur'
+  fxStyle.hidden = fxShape.hidden = !blur
+  if (blur) {
+    segBtns(fxStyle, [
+      ['blur', 'Blur', 'Soft blur', e.style === 'blur', () => editEffect(e, { style: 'blur' })],
+      ['pixel', 'Pixelate', 'Big pixel blocks', e.style === 'pixelate', () => editEffect(e, { style: 'pixelate' })],
+    ])
+    segBtns(fxShape, [
+      ['rect', '', 'Box', e.shape === 'rect', () => editEffect(e, { shape: 'rect' })],
+      ['ellipse', '', 'Oval', e.shape === 'ellipse', () => editEffect(e, { shape: 'ellipse' })],
+    ])
+  }
+  fxAmountLabel.textContent = blur ? 'Strength' : 'Opacity'
+  fxAmount.value = String(blur ? e.strength : e.opacity)
+  fxAmount.style.setProperty('--p', `${+fxAmount.value * 100}%`)
+  segBtns(fxScope, [
+    ['', 'Whole video', 'Show it for the whole video', !e.range, () => editEffect(e, { range: null })],
+    ['', 'Trimmed part', 'Only between the trim handles', !!e.range, () => scopeToTrim(e)],
+  ])
+  fxRange.textContent = e.range ? `${fmtF(e.range.first)} → ${fmtF(e.range.last)}` : ''
+}
+fxAmount.addEventListener('input', () => {
+  const e = selectedEffect()
+  if (!e) return
+  fxAmount.style.setProperty('--p', `${+fxAmount.value * 100}%`)
+  editEffect(e, e.kind === 'blur' ? { strength: +fxAmount.value } : { opacity: +fxAmount.value }, false)
+})
+fxAmount.addEventListener('change', () => persist())
+fx.onSelect = () => syncFxBar()
+fx.onChange = (_e, done) => {
+  if (done) persist()
+}
+fx.onContext = (e, x, y) =>
+  showMenu(x, y, [
+    e.kind === 'blur'
+      ? { label: e.style === 'blur' ? 'Pixelate instead' : 'Blur instead', icon: e.style === 'blur' ? 'pixel' : 'blur', run: () => editEffect(e, { style: e.style === 'blur' ? 'pixelate' : 'blur' }) }
+      : null,
+    { label: e.range ? 'Show for the whole video' : 'Only the trimmed part', icon: 'fitW', run: () => (e.range ? editEffect(e, { range: null }) : scopeToTrim(e)) },
+    '-',
+    { label: 'Delete', icon: 'trash', hint: 'Del', danger: true, run: () => deleteEffect(e) },
+  ])
+
+// ------------------------------------------------------------------- side panel: clips & effects
 const clipsList = h('div', { class: 'clips' })
-const clipsTitle = h('h5', {}, 'Clips')
-const exportAllBtn = h('button', { class: 'btn', html: icon('export') + 'Export all', onclick: () => exportAll() })
-const clearClipsBtn = h('button', { class: 'h5-btn', title: 'Remove all kept clips', onclick: () => removeAllClips() }, 'Clear')
 const clipsPage = h(
   'div',
   { class: 'tab-page' },
   group(
-    h('h5', {}, clipsTitle, clearClipsBtn),
-    h('div', { class: 'row-btns' }, h('button', { class: 'btn', html: icon('keep') + 'Keep selection', onclick: () => keepClip() }), exportAllBtn),
+    null,
     clipsList,
-    h('p', { class: 'note' }, 'Collect several selections here, then export them in one go.'),
+    h('p', { class: 'note' }, 'Click a clip to zoom to it. Click its start or end time, then use ← → to move that edge a frame at a time. Right-click for more.'),
   ),
 )
+const thumbUrls = new Map<number, string>()
+function clipThumb(img: HTMLImageElement, frame: number) {
+  const url = thumbUrls.get(frame)
+  if (url) return void (img.src = url)
+  void thumbs?.still(frame).then((c) => {
+    if (!c) return
+    const u = (c as HTMLCanvasElement).toDataURL('image/jpeg', 0.85)
+    thumbUrls.set(frame, u)
+    img.src = u
+  })
+}
 
 function renderClips() {
-  clipsTitle.textContent = clips.length ? `Clips · ${clips.length}` : 'Clips'
-  exportAllBtn.toggleAttribute('disabled', !clips.length || !media)
-  clearClipsBtn.hidden = !clips.length
   if (!clips.length) {
-    clipsList.replaceChildren(h('div', { class: 'empty' }, 'No clips kept yet.', h('br'), 'Select a range, then press ', h('kbd', {}, 'C'), ' or its bookmark button.'))
+    clipsList.replaceChildren(
+      h('div', { class: 'empty' }, 'No clips yet.', h('br'), 'Trim the video, then press ', h('kbd', {}, 'C'), ' or the bookmark to keep it here.'),
+    )
     return
   }
   clipsList.replaceChildren(
     ...clips.map((c) => {
       const name = h('input', { class: 'name', value: c.name, spellcheck: 'false', readonly: true }) as HTMLInputElement
-      name.addEventListener('dblclick', (e) => {
-        e.stopPropagation()
+      const rename = () => {
         name.readOnly = false
         name.focus()
         name.select()
+      }
+      name.addEventListener('dblclick', (e) => {
+        e.stopPropagation()
+        rename()
       })
       const commit = () => {
         name.readOnly = true
@@ -443,6 +641,7 @@ function renderClips() {
           c.name = v
           persist()
           tl.invalidate()
+          syncTrim()
         } else name.value = c.name
       }
       name.addEventListener('blur', commit)
@@ -453,97 +652,125 @@ function renderClips() {
         }
         e.stopPropagation()
       })
+      const edge = (which: Handle, f: number) =>
+        h(
+          'button',
+          {
+            class: 'edge',
+            'data-h': which,
+            title: `Pick the ${which === 'in' ? 'start' : 'end'}, then ← → move it a frame at a time`,
+            onclick: (e: MouseEvent) => {
+              e.stopPropagation()
+              selectClip(c, true)
+              pickHandle(which)
+            },
+          },
+          fmtF(f),
+        )
+      const img = h('img', { class: 'thumb', alt: '' }) as HTMLImageElement
+      clipThumb(img, c.first)
       const n = c.last - c.first + 1
       const row = h(
         'div',
-        { class: 'clip', 'data-id': c.id, onclick: () => selectClip(c), ondblclick: () => player.playRangeFrames(c.first, c.last, true) },
-        h('span', { class: 'dot', style: { background: c.color } }),
-        h('div', { class: 'meta' }, name, h('div', { class: 'range' }, `${fmtF(c.first)} → ${fmtF(c.last)} · ${formatLength(n, player.fps)}`)),
+        {
+          class: 'clip',
+          'data-id': c.id,
+          onclick: () => selectClip(c, true),
+          ondblclick: () => player.playRangeFrames(c.first, c.last, true),
+          oncontextmenu: (e: MouseEvent) => {
+            e.preventDefault()
+            clipMenu(c, e.clientX, e.clientY, rename)
+          },
+        },
+        h('div', { class: 'thumb-wrap', style: { '--c': c.color } }, img, h('span', { class: 'len' }, formatLength(n, player.fps))),
+        h('div', { class: 'meta' }, name, h('div', { class: 'range' }, edge('in', c.first), h('span', {}, '→'), edge('out', c.last))),
         h(
           'div',
           { class: 'acts' },
-          btn('play', 'Play clip', (e) => {
-            e.stopPropagation()
-            player.playRangeFrames(c.first, c.last, true)
-          }),
           btn('export', 'Export clip', (e) => {
             e.stopPropagation()
             enqueueClip(c, c.name)
           }),
-          btn('trash', 'Remove clip', (e) => {
+          btn('trash', 'Delete clip', (e) => {
             e.stopPropagation()
             removeClip(c)
           }),
         ),
       )
-      row.title = 'Click to select · double-click to play · double-click the name to rename'
+      row.title = 'Click to zoom to it · double-click to play · right-click for more'
       return row
     }),
   )
   renderClipActive()
 }
 function renderClipActive() {
-  const a = activeClip()
-  clipsList.querySelectorAll<HTMLElement>('.clip').forEach((el) => el.classList.toggle('active', el.dataset.id === a?.id))
+  clipsList.querySelectorAll<HTMLElement>('.clip').forEach((el) => {
+    const on = el.dataset.id === linked
+    el.classList.toggle('active', on)
+    el.querySelectorAll<HTMLElement>('.edge').forEach((b) => b.classList.toggle('on', on && tl.activeHandle === b.dataset.h))
+  })
 }
 
-// ------------------------------------------------------------------- panel: export
-const folderRow = h('div', { class: 'folder' })
-syncers.push(() => {
-  const useFolder = s.saveTo === 'folder' && outDir
-  folderRow.replaceChildren(
-    h('span', { class: 'ic', html: icon(useFolder ? 'open' : 'install') }),
-    h('span', { class: 'name' }, useFolder ? outDir!.name : 'Browser downloads'),
-    h('button', { class: 'btn', onclick: () => pickFolder() }, useFolder ? 'Change' : 'Pick folder'),
-    useFolder ? h('button', { class: 'btn', title: 'Back to downloads', onclick: () => set({ saveTo: 'downloads' }) }, 'Reset') : '',
-  )
-})
-const canPickFolder = 'showDirectoryPicker' in window
-const qualityCtl = seg('Quality', 'quality', [['medium', 'Medium'], ['high', 'High'], ['max', 'Max']])
-const frameQualityCtl = slider('Quality', 'frameQuality', 0.5, 1, 0.01, (v) => `${Math.round(v * 100)}%`)
-const modeNote = h('p', { class: 'note' })
-syncers.push(() => {
-  qualityCtl.style.display = s.clipMode === 'encode' ? '' : 'none'
-  frameQualityCtl.style.display = s.frameFormat === 'png' ? 'none' : ''
-  modeNote.textContent =
-    s.clipMode === 'copy'
-      ? 'Copies the original video data: no quality loss, done in a blink. The clip carries a hidden lead-in to the previous key frame, so players start on your exact first frame.'
-      : 'Renders exactly your frames to H.264 with your GPU. Slower, but every app and upload site cuts it the same way.'
-})
-const settingsPage = h(
+const effectsList = h('div', { class: 'clips fx-list' })
+const effectsPage = h(
   'div',
   { class: 'tab-page' },
   group(
-    'Clips',
-    seg('Export', 'clipMode', [['copy', 'Instant'], ['encode', 'Re-encode']]),
-    modeNote,
-    qualityCtl,
-    h('p', { class: 'note' }, 'Sound follows the Mute button: while the player is muted, clips export silent.'),
-  ),
-  group('Frames', seg('Format', 'frameFormat', [['png', 'PNG'], ['jpeg', 'JPEG'], ['webp', 'WebP']]), frameQualityCtl),
-  group(
-    'Save to',
-    folderRow,
+    null,
     h(
-      'p',
-      { class: 'note' },
-      canPickFolder
-        ? 'Pick a folder once and every clip and frame lands there instantly, with no download prompts.'
-        : 'This browser saves to Downloads. Chrome and Edge can also write straight into a folder.',
+      'div',
+      { class: 'row-btns' },
+      h('button', { class: 'btn', html: icon('blur') + 'Blur', onclick: () => addBlur() }),
+      h('button', { class: 'btn', html: icon('image') + 'Image', onclick: () => imageInput.click() }),
     ),
-  ),
-  group(
-    'Playback',
-    slider('Hold ← → to scrub at', 'scrubFps', 1, 60, 1, (v) => `${v} fps`),
-    slider('Volume', 'volume', 0, 1, 0.01, (v) => `${Math.round(v * 100)}%`),
-    seg('Time display', 'timeFormat', [['timecode', 'Timecode'], ['clock', 'Seconds'], ['frames', 'Frames']], true),
-    toggle('Filmstrip thumbnails', 'thumbnails'),
+    effectsList,
+    h('p', { class: 'note' }, 'Drag a box on the video to move it, or its corners to resize. Effects are burned into exports and saved frames at full resolution.'),
   ),
 )
+function renderEffects() {
+  if (!effects.length) {
+    effectsList.replaceChildren(h('div', { class: 'empty' }, 'No effects yet.', h('br'), 'Blur faces, plates or screens, or drop a logo onto the video.'))
+    return
+  }
+  effectsList.replaceChildren(
+    ...effects.map((e) => {
+      const img = e.kind === 'image' && e.image ? images.get(e.image) : null
+      const ic = h('span', { class: 'fx-ic', html: img ? '' : icon(e.style === 'pixelate' ? 'pixel' : 'blur') })
+      if (img) {
+        const c = h('canvas', { width: 80, height: 80 }) as HTMLCanvasElement
+        const k = Math.min(80 / img.width, 80 / img.height)
+        c.getContext('2d')!.drawImage(img, (80 - img.width * k) / 2, (80 - img.height * k) / 2, img.width * k, img.height * k)
+        ic.append(c)
+      }
+      return h(
+        'div',
+        {
+          class: `clip fx-row${e.id === fx.selected ? ' active' : ''}`,
+          onclick: () => focusEffect(e),
+          oncontextmenu: (ev: MouseEvent) => {
+            ev.preventDefault()
+            focusEffect(e)
+            fx.onContext(e, ev.clientX, ev.clientY)
+          },
+        },
+        ic,
+        h('div', { class: 'meta' }, h('div', { class: 'name' }, e.name), h('div', { class: 'range' }, e.range ? `${fmtF(e.range.first)} → ${fmtF(e.range.last)}` : 'Whole video')),
+        h(
+          'div',
+          { class: 'acts' },
+          btn('trash', 'Delete', (ev) => {
+            ev.stopPropagation()
+            deleteEffect(e)
+          }),
+        ),
+      )
+    }),
+  )
+}
 
 const tabs: [string, string, HTMLElement][] = [
   ['Clips', 'film', clipsPage],
-  ['Settings', 'sliders', settingsPage],
+  ['Effects', 'blur', effectsPage],
 ]
 const tabBtns = tabs.map(([name, ic, page], i) => {
   const b = h('button', { html: icon(ic) + name, onclick: () => selectTab(i) })
@@ -561,21 +788,81 @@ function selectTab(i: number) {
 const panel = h('aside', { class: 'panel glass needs-media' }, h('div', { class: 'tabs' }, ...tabBtns.map(([b]) => b)), h('div', { class: 'panel-body' }, ...tabs.map((t) => t[2])))
 let panelOpen = false
 try {
-  const saved = localStorage.getItem('vidbandit.panel')
-  if (saved != null) panelOpen = saved === '1' && matchMedia('(min-width: 761px)').matches
+  panelOpen = localStorage.getItem('vidbandit.panel') === '1' && matchMedia('(min-width: 761px)').matches
 } catch { /* ignore */ }
 function togglePanel(force?: boolean) {
   panelOpen = force ?? !panelOpen
   panel.classList.toggle('closed', !panelOpen)
-  panelBtn.classList.toggle('on', panelOpen)
+  clipsBtn.classList.toggle('on', panelOpen)
   document.body.classList.toggle('panel-open', panelOpen)
   try {
     localStorage.setItem('vidbandit.panel', panelOpen ? '1' : '0')
   } catch { /* ignore */ }
 }
 
+// ------------------------------------------------------------------- context menu
+type MenuItem = { label: string; icon?: string; hint?: string; danger?: boolean; disabled?: boolean; run: () => void }
+const ctxMenu = h('div', { class: 'menu glass ctx' })
+function showMenu(x: number, y: number, items: (MenuItem | '-' | null)[]) {
+  ctxMenu.replaceChildren(
+    ...items
+      .filter((i): i is MenuItem | '-' => i != null)
+      .map((i) =>
+        i === '-'
+          ? h('hr')
+          : h(
+              'button',
+              {
+                class: i.danger ? 'danger' : '',
+                disabled: i.disabled,
+                onclick: () => {
+                  hideMenu()
+                  i.run()
+                },
+              },
+              h('span', { class: 'ic', html: i.icon ? icon(i.icon) : '' }),
+              h('b', {}, i.label),
+              i.hint ? h('kbd', {}, i.hint) : '',
+            ),
+      ),
+  )
+  ctxMenu.classList.add('open')
+  const r = ctxMenu.getBoundingClientRect()
+  ctxMenu.style.left = `${clamp(x, 8, innerWidth - r.width - 8)}px`
+  ctxMenu.style.top = `${y + r.height > innerHeight - 8 ? Math.max(8, y - r.height) : y}px`
+}
+const hideMenu = () => ctxMenu.classList.remove('open')
+
+function timelineMenu(info: ContextInfo) {
+  if (info.clip) return clipMenu(info.clip, info.clientX, info.clientY)
+  const trimmed = isTrimmed()
+  showMenu(info.clientX, info.clientY, [
+    { label: 'Start here', icon: 'back', hint: 'I', run: () => setIn(info.frame) },
+    { label: 'End here', icon: 'fwd', hint: 'O', run: () => setOut(info.frame) },
+    { label: 'Reset to the whole video', icon: 'fitW', hint: 'Esc', disabled: !trimmed, run: () => resetTrim() },
+    '-',
+    { label: 'Keep as a clip', icon: 'keep', hint: 'C', disabled: !trimmed || !!linkedClip(), run: () => keepClip() },
+    { label: trimmed ? 'Export the trimmed part' : 'Export the video', icon: 'export', hint: 'E', run: () => exportTrim() },
+    '-',
+    { label: 'Add a blur', icon: 'blur', hint: 'B', run: () => addBlur() },
+    { label: 'Add an image or logo…', icon: 'image', run: () => imageInput.click() },
+  ])
+}
+function clipMenu(c: Clip, x: number, y: number, rename?: () => void) {
+  showMenu(x, y, [
+    { label: 'Play', icon: 'play', run: () => player.playRangeFrames(c.first, c.last, true) },
+    { label: 'Zoom to it', icon: 'fitW', run: () => selectClip(c, true) },
+    rename ? { label: 'Rename', icon: 'pen', run: rename } : null,
+    '-',
+    { label: 'Export', icon: 'export', run: () => enqueueClip(c, c.name) },
+    clips.length > 1 ? { label: `Export all ${clips.length} clips`, icon: 'export', hint: 'Shift+E', run: () => exportAll() } : null,
+    '-',
+    { label: 'Delete clip', icon: 'trash', hint: 'Del', danger: true, run: () => removeClip(c) },
+  ])
+}
+
 // ------------------------------------------------------------------- overlays
-const drop = h('div', { class: 'drop' }, h('div', {}, 'Drop to open'))
+const drop = h('div', { class: 'drop' }, h('div', {}, 'Drop a video to open it, or an image to put it on the video'))
 const loadingMsg = h('div', { class: 'msg' })
 const loadingFile = h('div', { class: 'file' })
 const loading = h('div', { class: 'loading' }, h('div', { class: 'box glass' }, h('div', { class: 'spinner' }), loadingFile, loadingMsg))
@@ -585,27 +872,42 @@ const jobsEl = h('div', { class: 'jobs' })
 const KEYS: [string, string][] = [
   ['Space / K', 'Play / pause'], ['← →', 'Step 1 frame (hold to scrub)'], ['Shift + ← →', 'Jump 1 s'], ['Ctrl + ← →', 'Jump 10 s'],
   ['J / L', 'Shuttle back / forward'], ['< >', 'Slower / faster'], ['Home / End', 'Start / end'], ['0–9', 'Jump to 0–90 %'],
-  ['Drag filmstrip', 'Select a clip'], ['Click outside it', 'Unselect'], ['Esc', 'Unselect'], ['Shift + click', 'Extend selection'],
-  ['I / O', 'Start / end at playhead'], ['↑ ↓', 'Previous / next marker'], ['P', 'Play selection'], ['E', 'Export clip'],
-  ['S', 'Save frame'], ['Shift + S', 'Copy frame'], ['M', 'Mute (clips export silent)'], ['C', 'Keep clip for later'],
-  ['Scroll / pinch', 'Zoom at playhead'], ['Shift + scroll', 'Zoom at pointer'], ['Swipe sideways / Alt + scroll', 'Pan'], ['+ / −', 'Zoom'],
-  ['\\', 'Show whole video'], ['Z', 'Zoom to selection'], ['Alt + drag', 'Drag without snapping'], ['F', 'Fullscreen'],
-  ['H', 'Clips & settings'], ['D', 'Video info'], ['Ctrl + O', 'Open video'], ['?', 'This list'],
+  ['Drag the handles', 'Trim start / end'], ['[ / ]', 'Pick the start / end handle'], ['← → (handle picked)', 'Move it 1 frame'], ['I / O', 'Start / end at playhead'],
+  ['Drag on filmstrip', 'Trim to a new range'], ['Esc', 'Let go / reset trim'], ['P', 'Play the trimmed part'], ['E', 'Export'],
+  ['C', 'Keep as a clip'], ['Shift + E', 'Export all clips'], ['Del', 'Delete picked clip or effect'], ['Right-click', 'More options'],
+  ['B', 'Add a blur'], ['S / Shift + S', 'Save / copy frame'], ['M', 'Mute (exports too)'], ['F', 'Fullscreen'],
+  ['Scroll / pinch', 'Zoom at playhead'], ['Shift + scroll', 'Zoom at pointer'], ['Middle-drag', 'Pan the timeline'], ['Alt + scroll', 'Pan the timeline'],
+  ['\\', 'Show whole video'], ['Z', 'Zoom to the trim'], ['H', 'Clips & effects'], ['D', 'Video info'],
 ]
 const help = h(
   'div',
   { class: 'modal', onclick: (e: MouseEvent) => e.target === help && help.classList.remove('show') },
-  h('div', { class: 'box glass', style: { width: 'min(640px, 100%)' } }, h('h3', {}, 'Keyboard shortcuts'), h('div', { class: 'keys' }, ...KEYS.map(([k, d]) => h('div', {}, h('span', {}, d), h('kbd', {}, k))))),
+  h('div', { class: 'box glass', style: { width: 'min(680px, 100%)' } }, h('h3', {}, 'Keyboard & mouse'), h('div', { class: 'keys' }, ...KEYS.map(([k, d]) => h('div', {}, h('span', {}, d), h('kbd', {}, k))))),
 )
 
 const app = $('#app')
-app.append(playerEl, topbar, stats, panel, timeline, jobsEl, drop, loading, toasts, help, fileInput)
+app.append(playerEl, topbar, settingsPop, stats, panel, timeline, jobsEl, drop, loading, toasts, help, ctxMenu, fileInput, imageInput)
 
 function toast(msg: string, kind: 'ok' | 'err' | '' = '', ms = 3500) {
   const t = h('div', { class: `toast glass ${kind}` }, msg)
   toasts.append(t)
   setTimeout(() => t.remove(), ms)
 }
+
+document.addEventListener('click', (e) => {
+  if (!speedMenu.contains(e.target as Node)) speedMenu.classList.remove('open')
+  if (!ctxMenu.contains(e.target as Node)) hideMenu()
+  if (!settingsPop.contains(e.target as Node)) toggleSettings(false)
+})
+document.addEventListener(
+  'contextmenu',
+  (e) => {
+    if (!ctxMenu.contains(e.target as Node)) hideMenu()
+  },
+  true,
+)
+window.addEventListener('blur', hideMenu)
+window.addEventListener('resize', hideMenu)
 
 // ------------------------------------------------------------------- settings → app
 function apply(patch: Partial<Settings>) {
@@ -619,16 +921,17 @@ function apply(patch: Partial<Settings>) {
     tl.relayout()
   }
   if ('timeFormat' in patch) {
-    syncSelection()
+    syncTrim()
     renderClips()
+    renderEffects()
   }
-  if ('muted' in patch) syncSelection()
   tl.invalidate()
 }
 
 function makeThumbs() {
   thumbs?.dispose()
   thumbs = null
+  thumbUrls.clear()
   if (media?.info.canDecode) {
     thumbs = new Thumbnails(media, Math.round(THUMB_H * (window.devicePixelRatio || 1)))
     thumbs.onReady = () => tl.invalidate()
@@ -656,7 +959,30 @@ function waitForMetadata(v: HTMLVideoElement) {
   })
 }
 
+async function loadBitmap(blob: Blob): Promise<ImageBitmap> {
+  try {
+    return await createImageBitmap(blob)
+  } catch {
+    // SVG and a few other formats only decode through an <img>.
+    const url = URL.createObjectURL(blob)
+    try {
+      const img = new Image()
+      img.src = url
+      await img.decode()
+      const w = Math.min(img.naturalWidth || 1024, 4096)
+      const hgt = Math.round(w * ((img.naturalHeight || 1024) / (img.naturalWidth || 1024)))
+      return await createImageBitmap(img, { resizeWidth: w, resizeHeight: hgt })
+    } finally {
+      URL.revokeObjectURL(url)
+    }
+  }
+}
+
 async function openFile(f: File) {
+  if (IMAGE_EXT.test(f.name) || f.type.startsWith('image/')) {
+    if (!file) return toast('Open a video first, then drop the image on it', '', 3500)
+    return void addImage(f)
+  }
   if (!f.type.startsWith('video/') && !VIDEO_EXT.test(f.name) && !f.type.startsWith('audio/')) {
     return toast(`${f.name} doesn't look like a video`, 'err')
   }
@@ -697,6 +1023,22 @@ async function openFile(f: File) {
     clips = st?.clips ?? []
     inPt = st?.inPt ?? null
     outPt = st?.outPt ?? null
+    linked = null
+    fx.select(null)
+    tl.setHandle(null)
+    images.clear()
+    const saved = st?.effects ?? []
+    await Promise.all(
+      saved
+        .filter((e) => e.kind === 'image' && e.image)
+        .map(async (e) => {
+          const blob = await loadImage(e.image!)
+          const bmp = blob ? await loadBitmap(blob).catch(() => null) : null
+          if (bmp) images.set(e.image!, bmp)
+        }),
+    )
+    // An overlay whose picture is gone can't be shown or exported.
+    effects = saved.filter((e) => e.kind !== 'image' || (e.image && images.has(e.image)))
     const resumeAt = st?.frame ? Math.min(st.frame, player.lastFrame) : 0
 
     document.body.classList.add('has-media')
@@ -707,11 +1049,13 @@ async function openFile(f: File) {
     badgeEl.textContent = [m?.info.videoCodec, height ? `${height}p` : '', `${+player.fps.toFixed(2)}`].filter(Boolean).join(' · ')
     document.title = `${f.name} — VidBandit`
     makeThumbs()
+    fx.layout()
     player.seek(resumeAt)
     if (resumeAt) tl.centerOn(resumeAt)
     renderStats()
     renderClips()
-    syncSelection()
+    renderEffects()
+    syncTrim()
     syncPlay()
     syncZoom()
     if (resumeAt) toast(`Resumed at ${fmtF(resumeAt)}`, '', 2200)
@@ -729,98 +1073,131 @@ function persist() {
   if (!file) return
   clearTimeout(persistTimer)
   const f = file
-  persistTimer = window.setTimeout(() => saveFileState(f, { frame: player.frame, inPt, outPt, clips }), 500)
+  persistTimer = window.setTimeout(() => saveFileState(f, { frame: player.frame, inPt, outPt, clips, effects }), 500)
 }
 
-// ------------------------------------------------------------------- selection & clips
+// ------------------------------------------------------------------- trim & clips
+/** Moves the fences. A picked clip follows along unless `keepLink` is false (a brand-new range). */
+function setTrim(first: number, last: number, { keepLink = true, done = true } = {}) {
+  inPt = first
+  outPt = last
+  if (!keepLink) linked = null
+  const c = linkedClip()
+  if (c && (c.first !== first || c.last !== last)) {
+    c.first = first
+    c.last = last
+    if (done) {
+      clips.sort((a, b) => a.first - b.first)
+      renderClips()
+    }
+  }
+  syncTrim()
+  if (done) persist()
+}
 function setIn(f = player.frame) {
-  inPt = f
-  if (outPt != null && outPt < f) outPt = null
-  flashOsd(`In ${fmtF(f)}`)
-  syncSelection()
-  persist()
+  const t = trim()
+  setTrim(f, Math.max(f, t.last))
+  flashOsd(`Start ${fmtF(f)}`)
 }
 function setOut(f = player.frame) {
-  outPt = f
-  if (inPt != null && inPt > f) inPt = null
-  flashOsd(`Out ${fmtF(f)}`)
-  syncSelection()
-  persist()
+  const t = trim()
+  setTrim(Math.min(f, t.first), f)
+  flashOsd(`End ${fmtF(f)}`)
 }
-function goIn() {
-  const r = selection()
-  if (r) player.seek(r.first)
-}
-function goOut() {
-  const r = selection()
-  if (r) player.seek(r.last)
-}
-function clearSelection() {
-  if (inPt == null && outPt == null) return false
+function resetTrim() {
+  if (!isTrimmed() && !linked) return false
   inPt = outPt = null
-  syncSelection()
+  linked = null
+  tl.setHandle(null)
+  syncTrim()
   persist()
   return true
 }
-function playSelection() {
-  const r = selection()
-  if (!r) return toast('Select a range first: drag on the filmstrip, or press I and O', '', 3000)
-  player.playRangeFrames(r.first, r.last, true)
+/** Picks a fence so the arrow keys nudge it, and shows its frame. */
+function pickHandle(which: Handle) {
+  tl.setHandle(which)
+  const t = trim()
+  const f = which === 'in' ? t.first : t.last
+  player.seek(f)
+  tl.follow(f, false)
+  syncTrim()
 }
-function selectClip(c: Clip) {
+function nudgeHandle(which: Handle, delta: number) {
+  if (player.playing) player.pause()
+  const t = trim()
+  if (which === 'in') setTrim(clamp(t.first + delta, 0, t.last), t.last)
+  else setTrim(t.first, clamp(t.last + delta, t.first, player.lastFrame))
+  const n = trim()
+  const f = which === 'in' ? n.first : n.last
+  player.seek(f)
+  tl.follow(f, false)
+}
+function playTrim() {
+  const t = trim()
+  player.playRangeFrames(t.first, t.last, true)
+}
+function selectClip(c: Clip, zoom = false) {
+  linked = c.id
   inPt = c.first
   outPt = c.last
+  if (fx.selected) fx.select(null)
   player.seek(c.first)
-  if (!tl.isFitted) tl.follow(c.first, false)
-  syncSelection()
+  if (zoom) tl.zoomToRange(c, 0.75)
+  else if (!tl.isFitted) tl.follow(c.first, false)
+  syncTrim()
   persist()
 }
 function keepClip() {
-  const r = selection()
-  if (!r) return toast('Select a range first: drag on the filmstrip, or press I and O', '', 3000)
-  if (clips.some((c) => c.first === r.first && c.last === r.last)) return toast('That range is already kept', '', 2000)
+  if (!isTrimmed()) return toast('Trim the video first: drag the handles at either end of the timeline', '', 3500)
+  const t = trim()
+  const same = clips.find((c) => c.first === t.first && c.last === t.last)
+  if (same) {
+    linked = same.id
+    syncTrim()
+    return toast(`That's already ${same.name}`, '', 2000)
+  }
   const n = clips.length ? Math.max(...clips.map((c) => +(c.name.match(/^Clip (\d+)$/)?.[1] ?? 0))) + 1 : 1
-  const c: Clip = { id: crypto.randomUUID(), first: r.first, last: r.last, name: `Clip ${Math.max(n, clips.length + 1)}`, color: CLIP_COLORS[clips.length % CLIP_COLORS.length] }
+  const c: Clip = { id: uid(), first: t.first, last: t.last, name: `Clip ${Math.max(n, clips.length + 1)}`, color: CLIP_COLORS[clips.length % CLIP_COLORS.length] }
   clips = [...clips, c].sort((a, b) => a.first - b.first)
+  linked = c.id
   flashOsd(`Kept ${c.name}`, 'keep')
   renderClips()
-  syncSelection()
+  syncTrim()
   persist()
 }
 function removeClip(c: Clip) {
   clips = clips.filter((x) => x.id !== c.id)
+  if (linked === c.id) {
+    linked = null
+    tl.setHandle(null)
+  }
   renderClips()
-  syncSelection()
+  syncTrim()
   persist()
-}
-function removeAllClips() {
-  if (!clips.length) return
-  const removed = clips
-  clips = []
-  renderClips()
-  syncSelection()
-  persist()
-  const t = h('div', { class: 'toast glass update' }, h('span', {}, `Removed ${removed.length} clip${removed.length > 1 ? 's' : ''}`))
+  const t = h('div', { class: 'toast glass update' }, h('span', {}, `Deleted ${c.name}`))
   t.append(
-    h('button', {
-      class: 'btn',
-      onclick: () => {
-        clips = removed
-        renderClips()
-        syncSelection()
-        persist()
-        t.remove()
+    h(
+      'button',
+      {
+        class: 'btn',
+        onclick: () => {
+          clips = [...clips, c].sort((a, b) => a.first - b.first)
+          renderClips()
+          syncTrim()
+          persist()
+          t.remove()
+        },
       },
-    }, 'Undo'),
+      'Undo',
+    ),
   )
   toasts.append(t)
-  setTimeout(() => t.remove(), 6000)
+  setTimeout(() => t.remove(), 5000)
 }
 
 function markers() {
-  const m = new Set<number>([0, player.lastFrame])
-  if (inPt != null) m.add(inPt)
-  if (outPt != null) m.add(outPt)
+  const t = trim()
+  const m = new Set<number>([0, player.lastFrame, t.first, t.last])
   for (const c of clips) {
     m.add(c.first)
     m.add(c.last)
@@ -836,13 +1213,88 @@ function jumpMarker(dir: 1 | -1) {
 
 function toggleMute() {
   set({ muted: !s.muted })
-  flashOsd(s.muted ? 'Muted — clips export silent' : 'Sound on', s.muted ? 'mute' : 'vol')
+}
+
+// ------------------------------------------------------------------- effects
+function effectsChanged(done = true) {
+  fx.render()
+  syncFxBar()
+  if (done) persist()
+}
+function editEffect(e: Effect, patch: Partial<Effect>, done = true) {
+  Object.assign(e, patch)
+  effectsChanged(done)
+}
+/** New effects cover the trimmed part when there is one, otherwise the whole video. */
+const newRange = (): Range | null => (isTrimmed() ? trim() : null)
+function placeEffect(e: Effect) {
+  effects = [...effects, e]
+  // Make sure it's on screen to be adjusted.
+  if (e.range && (player.frame < e.range.first || player.frame > e.range.last)) player.seek(e.range.first)
+  fx.select(e.id)
+  effectsChanged()
+}
+function addBlur(at?: { x: number; y: number }) {
+  if (!file) return
+  const aspect = (video.videoWidth || 16) / (video.videoHeight || 9)
+  const w = 0.2
+  const hh = Math.min(0.8, w * aspect)
+  const cx = at?.x ?? 0.5
+  const cy = at?.y ?? 0.5
+  const n = effects.filter((e) => e.kind === 'blur').length + 1
+  placeEffect({
+    id: uid(), kind: 'blur', name: `Blur ${n}`,
+    x: clamp(cx - w / 2, 0, 1 - w), y: clamp(cy - hh / 2, 0, 1 - hh), w, h: hh,
+    style: 'blur', shape: 'rect', strength: 0.6, opacity: 1, range: newRange(),
+  })
+}
+async function addImage(f: File, at?: { x: number; y: number }) {
+  if (!file) return
+  try {
+    const bmp = await loadBitmap(f)
+    const id = uid()
+    images.set(id, bmp)
+    void saveImage(id, f)
+    const aspect = (video.videoWidth || 16) / (video.videoHeight || 9)
+    let w = 0.2
+    let hh = (w * aspect * bmp.height) / bmp.width
+    if (hh > 0.5) {
+      hh = 0.5
+      w = (hh * bmp.width) / bmp.height / aspect
+    }
+    const m = 0.03
+    const x = at ? clamp(at.x - w / 2, 0, 1 - w) : 1 - w - m
+    const y = at ? clamp(at.y - hh / 2, 0, 1 - hh) : m * aspect
+    placeEffect({
+      id: uid(), kind: 'image', name: f.name.replace(/\.[^.]+$/, '') || 'Image', image: id,
+      x, y, w, h: hh, style: 'blur', shape: 'rect', strength: 0, opacity: 1, range: newRange(),
+    })
+  } catch (e) {
+    toast(`Couldn't use that image: ${(e as Error).message}`, 'err', 5000)
+  }
+}
+function deleteEffect(e: Effect) {
+  effects = effects.filter((x) => x.id !== e.id)
+  if (e.image && !effects.some((x) => x.image === e.image)) {
+    images.delete(e.image)
+    void deleteImage(e.image)
+  }
+  if (fx.selected === e.id) fx.select(null)
+  effectsChanged()
+}
+function scopeToTrim(e: Effect) {
+  if (!isTrimmed()) return toast('Trim the video first, then the effect can cover just that part', '', 3500)
+  editEffect(e, { range: trim() })
+}
+function focusEffect(e: Effect) {
+  if (e.range && (player.frame < e.range.first || player.frame > e.range.last)) player.seek(e.range.first)
+  fx.select(e.id)
 }
 
 // ------------------------------------------------------------------- saving files
 const baseName = () => (file?.name ?? 'video').replace(/\.[^.]+$/, '')
 const safe = (n: string) => n.replace(/[\\/:*?"<>|]+/g, '_').trim() || 'clip'
-/** Clips carry sound exactly when the player does: the Mute button decides. */
+/** Exports carry sound exactly when the player does: the Mute button decides. */
 const clipHasAudio = () => !!media?.audio && !s.muted
 
 async function pickFolder() {
@@ -852,7 +1304,7 @@ async function pickFolder() {
     outDir = await pick.call(window, { id: 'vidbandit-out', mode: 'readwrite', startIn: 'videos' })
     await saveFolder(outDir)
     set({ saveTo: 'folder' })
-    toast(`Clips and stills now save to “${outDir.name}”`, 'ok')
+    toast(`Clips and frames now save to “${outDir.name}”`, 'ok')
   } catch (e) {
     if ((e as Error).name !== 'AbortError') toast(`Couldn't use that folder: ${(e as Error).message}`, 'err', 6000)
   }
@@ -906,15 +1358,6 @@ async function writeBlob(dir: FileSystemDirectoryHandle | null, name: string, bl
 }
 
 // ------------------------------------------------------------------- stills
-async function currentFrameCanvas() {
-  if (video.seeking) await new Promise((r) => video.addEventListener('seeked', r, { once: true }))
-  const c = document.createElement('canvas')
-  c.width = video.videoWidth
-  c.height = video.videoHeight
-  c.getContext('2d')!.drawImage(video, 0, 0, c.width, c.height)
-  return c
-}
-
 async function saveStill(copy = false) {
   if (!file || !video.videoWidth) return
   const dirP = copy ? null : writableFolder()
@@ -923,16 +1366,16 @@ async function saveStill(copy = false) {
   void flashEl.offsetWidth
   flashEl.classList.add('go')
   try {
-    const c = await currentFrameCanvas()
+    if (video.seeking) await new Promise((r) => video.addEventListener('seeked', r, { once: true }))
+    // Full resolution, with any blur or overlay on this frame burned in.
+    const c = renderStill(video, activeAt(effects, frame), images)
+    const png = () => new Promise<Blob>((res, rej) => c.toBlob((b) => (b ? res(b) : rej(new Error('encode failed'))), 'image/png'))
     if (copy) {
-      const png = new Promise<Blob>((res, rej) => c.toBlob((b) => (b ? res(b) : rej(new Error('encode failed'))), 'image/png'))
-      await navigator.clipboard.write([new ClipboardItem({ 'image/png': png })])
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': png() })])
       return toast(`Copied frame ${fmtF(frame)} · ${c.width}×${c.height}`, 'ok', 2200)
     }
-    const type = `image/${s.frameFormat}`
-    const blob = await new Promise<Blob>((res, rej) => c.toBlob((b) => (b ? res(b) : rej(new Error('encode failed'))), type, s.frameFormat === 'png' ? undefined : s.frameQuality))
-    const ext = s.frameFormat === 'jpeg' ? 'jpg' : s.frameFormat
-    const name = await writeBlob(await dirP, `${safe(baseName())}_${stamp(frame, player.fps)}.${ext}`, blob)
+    const blob = await png()
+    const name = await writeBlob(await dirP, `${safe(baseName())}_${stamp(frame, player.fps)}.png`, blob)
     toast(`Saved ${name} · ${c.width}×${c.height} · ${fmtBytes(blob.size)}`, 'ok', 2600)
   } catch (e) {
     console.error(e)
@@ -940,11 +1383,12 @@ async function saveStill(copy = false) {
   }
 }
 
-// ------------------------------------------------------------------- clip export queue
+// ------------------------------------------------------------------- export queue
 interface Job {
   range: Range
   name: string
   audio: boolean
+  fx: Effect[]
   el: HTMLElement
   bar: HTMLElement
   pct: HTMLElement
@@ -955,26 +1399,27 @@ interface Job {
 const queue: Job[] = []
 let running = false
 
-function exportSelection() {
-  const r = selection()
-  if (!r) return toast('Select a range first: drag on the filmstrip, or press I and O', '', 3000)
-  const c = activeClip()
-  enqueueClip(r, c?.name)
+function exportTrim() {
+  if (!file) return
+  const c = linkedClip()
+  enqueueClip(trim(), c?.name, undefined, !isTrimmed())
 }
 function exportAll() {
-  if (!clips.length) return toast('No kept clips yet. Select a range and press C.', '', 3000)
+  if (!clips.length) return toast('No clips yet. Trim the video and press C to keep one.', '', 3000)
   const dir = writableFolder()
   for (const c of clips) enqueueClip(c, c.name, dir)
 }
 
-function enqueueClip(r: Range, label?: string, dir?: Promise<FileSystemDirectoryHandle | null>) {
+function enqueueClip(r: Range, label?: string, dir?: Promise<FileSystemDirectoryHandle | null>, whole = false) {
   if (!file || !media) return toast('This format can be played but not cut', 'err')
   const audio = clipHasAudio()
-  const stem = label ? `${safe(baseName())}_${safe(label)}` : `${safe(baseName())}_${stamp(r.first, player.fps)}-${stamp(r.last, player.fps)}`
-  const name = `${stem}${!audio && media.audio ? '_muted' : ''}`
+  // A snapshot, so editing effects while this waits in the queue doesn't change it.
+  const used = touching(effects, r).map((e) => ({ ...e }))
+  const stem = label ? `${safe(baseName())}_${safe(label)}` : whole ? safe(baseName()) : `${safe(baseName())}_${stamp(r.first, player.fps)}-${stamp(r.last, player.fps)}`
+  const name = `${stem}${!audio && media.audio ? '_muted' : ''}${whole && audio && !used.length ? '_copy' : ''}`
   const bar = h('i', { style: { width: '0%' } })
   const pct = h('em', {}, 'queued')
-  const job: Job = { range: { ...r }, name, audio, el: null!, bar, pct, exp: null, canceled: false, dir: dir ?? writableFolder() }
+  const job: Job = { range: { ...r }, name, audio, fx: used, el: null!, bar, pct, exp: null, canceled: false, dir: dir ?? writableFolder() }
   job.el = h(
     'div',
     { class: 'job glass queued' },
@@ -1023,9 +1468,7 @@ async function runJob(job: Job) {
       start,
       end,
       audio: job.audio,
-      mode: s.clipMode,
-      container: 'auto',
-      quality: s.quality,
+      process: job.fx.length ? new FxFrames(job.fx, images, job.range.first, m.info.fps).process : undefined,
       onProgress: (p) => {
         job.bar.style.width = `${Math.round(p * 100)}%`
         job.pct.textContent = `${Math.round(p * 100)}%`
@@ -1078,8 +1521,16 @@ window.addEventListener('drop', (e) => {
   dragDepth = 0
   drop.classList.remove('show')
   const files = [...(e.dataTransfer?.files ?? [])]
-  const f = files.find((x) => x.type.startsWith('video/') || VIDEO_EXT.test(x.name)) ?? files[0]
-  if (f) openFile(f)
+  const vid = files.find((x) => x.type.startsWith('video/') || VIDEO_EXT.test(x.name))
+  if (vid) return void openFile(vid)
+  const img = files.find((x) => x.type.startsWith('image/') || IMAGE_EXT.test(x.name))
+  if (img && file) {
+    // Dropped onto the picture: put it where it landed.
+    const r = fx.layer.getBoundingClientRect()
+    const inside = e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom
+    return void addImage(img, inside ? { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height } : undefined)
+  }
+  if (files[0]) openFile(files[0])
 })
 window.addEventListener('paste', (e) => {
   const f = [...(e.clipboardData?.files ?? [])][0]
@@ -1111,19 +1562,28 @@ window.addEventListener('keydown', (e) => {
     return e.preventDefault()
   }
   if (k === 'escape') {
-    if (help.classList.contains('show') || speedMenu.classList.contains('open')) {
+    // Peel back one layer at a time.
+    if (ctxMenu.classList.contains('open')) hideMenu()
+    else if (help.classList.contains('show') || speedMenu.classList.contains('open') || settingsPop.classList.contains('open')) {
       help.classList.remove('show')
       speedMenu.classList.remove('open')
-    } else if (!clearSelection() && statsOpen) toggleStats(false)
+      toggleSettings(false)
+    } else if (fx.selected) fx.select(null)
+    else if (tl.activeHandle) tl.setHandle(null)
+    else if (!resetTrim() && statsOpen) toggleStats(false)
     return
   }
   if (!file) {
     if (k === 'o' && !mod) fileInput.click()
     return
   }
+  const handle = tl.activeHandle
   if (mod) {
-    if (k === 'arrowleft' || k === 'arrowright') player.seek(player.frame + (k === 'arrowleft' ? -1 : 1) * Math.round(BIG_JUMP * player.fps))
-    else if (k === 'c' && !window.getSelection()?.toString()) saveStill(true)
+    if (k === 'arrowleft' || k === 'arrowright') {
+      const d = (k === 'arrowleft' ? -1 : 1) * Math.round(BIG_JUMP * player.fps)
+      if (handle) nudgeHandle(handle, d)
+      else player.seek(player.frame + d)
+    } else if (k === 'c' && !window.getSelection()?.toString()) saveStill(true)
     else if (k === 's') saveStill()
     else return
     return e.preventDefault()
@@ -1132,10 +1592,13 @@ window.addEventListener('keydown', (e) => {
 
   if (k in STEP_KEYS) {
     e.preventDefault()
-    if (e.shiftKey && k.startsWith('arrow')) return player.seek(player.frame + STEP_KEYS[k] * Math.round(JUMP * player.fps))
+    const dir = STEP_KEYS[k]
+    // A picked trim handle (or clip edge) moves instead of the playhead; holding the key keeps it going.
+    if (handle) return nudgeHandle(handle, e.shiftKey ? dir * Math.round(JUMP * player.fps) : dir)
+    if (e.shiftKey && k.startsWith('arrow')) return player.seek(player.frame + dir * Math.round(JUMP * player.fps))
     if (e.repeat) return
     holdKey = k
-    player.startHold(STEP_KEYS[k], s.scrubFps, HOLD_DELAY)
+    player.startHold(dir, s.scrubFps, HOLD_DELAY)
     return
   }
   if (e.repeat && !['+', '=', '-', '_', '<', '>'].includes(k)) return e.preventDefault()
@@ -1164,30 +1627,39 @@ window.addEventListener('keydown', (e) => {
     case 'end':
       player.seek(player.lastFrame)
       break
+    case '[':
+      pickHandle('in')
+      break
+    case ']':
+      pickHandle('out')
+      break
     case 'i':
-      if (e.shiftKey) goIn()
+      if (e.shiftKey) pickHandle('in')
       else setIn()
       break
     case 'o':
-      if (e.shiftKey) goOut()
+      if (e.shiftKey) pickHandle('out')
       else setOut()
       break
     case 'p':
-      playSelection()
+      playTrim()
       break
     case 'e':
       if (e.shiftKey) exportAll()
-      else exportSelection()
+      else exportTrim()
       break
     case 'c':
-    case 'enter':
       keepClip()
+      break
+    case 'b':
+      addBlur()
       break
     case 'delete':
     case 'backspace': {
-      const c = activeClip()
-      if (c) removeClip(c)
-      else clearSelection()
+      const fxSel = selectedEffect()
+      const c = linkedClip()
+      if (fxSel) deleteEffect(fxSel)
+      else if (c) removeClip(c)
       break
     }
     case 's':
@@ -1201,7 +1673,7 @@ window.addEventListener('keydown', (e) => {
       const i = SPEEDS.indexOf(s.rate)
       const next = SPEEDS[Math.max(0, Math.min(SPEEDS.length - 1, (i < 0 ? 3 : i) + (k === '>' ? 1 : -1)))]
       set({ rate: next })
-      flashOsd(`Speed ${next}×`, 'gauge')
+      flashOsd(`Speed ${next}×`)
       break
     }
     case '+':
@@ -1213,14 +1685,12 @@ window.addEventListener('keydown', (e) => {
       tl.zoomBy(1 / 1.6)
       break
     case '\\':
-      tl.fit()
+      tl.fit(true)
       break
-    case 'z': {
-      const r = selection()
-      if (r) tl.zoomToRange(r)
+    case 'z':
+      if (isTrimmed()) tl.zoomToRange(trim(), 0.75)
       else tl.zoomBy(8)
       break
-    }
     case 'f':
       toggleFullscreen()
       break
@@ -1293,7 +1763,6 @@ if (lq?.setConsumer) {
 }
 
 // ------------------------------------------------------------------- init
-Object.assign(s, loadSettings())
 apply(s)
 let tab = 0
 try {
@@ -1303,7 +1772,8 @@ selectTab(Math.min(tab, tabs.length - 1))
 togglePanel(panelOpen)
 toggleStats(false)
 syncPlay()
-syncSelection()
+syncTrim()
+syncFxBar()
 sync()
 void loadFolder().then((d) => {
   outDir = d

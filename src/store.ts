@@ -1,4 +1,4 @@
-import type { ClipMode, ClipQuality } from './media'
+import type { Effect } from './effects'
 import type { TimeFormat } from './time'
 import type { Clip } from './timeline'
 
@@ -11,10 +11,6 @@ export interface Settings {
   scrubFps: number
   timeFormat: TimeFormat
   thumbnails: boolean
-  clipMode: ClipMode
-  quality: ClipQuality
-  frameFormat: 'png' | 'jpeg' | 'webp'
-  frameQuality: number
   saveTo: 'downloads' | 'folder'
 }
 
@@ -25,10 +21,6 @@ export const DEFAULTS: Settings = {
   scrubFps: 10,
   timeFormat: 'timecode',
   thumbnails: true,
-  clipMode: 'copy',
-  quality: 'high',
-  frameFormat: 'png',
-  frameQuality: 0.92,
   saveTo: 'downloads',
 }
 
@@ -62,6 +54,7 @@ export interface FileState {
   inPt: number | null
   outPt: number | null
   clips: Clip[]
+  effects?: Effect[]
   at: number
 }
 
@@ -104,13 +97,52 @@ function pruneFileStates() {
 }
 
 // ------------------------------------------------------------------- export folder (IndexedDB keeps the handle)
+let dbp: Promise<IDBDatabase> | null = null
 function idb(): Promise<IDBDatabase> {
-  return new Promise((res, rej) => {
-    const r = indexedDB.open('vidbandit', 1)
-    r.onupgradeneeded = () => r.result.createObjectStore('kv')
+  dbp ??= new Promise((res, rej) => {
+    const r = indexedDB.open('vidbandit', 2)
+    r.onupgradeneeded = () => {
+      const names = r.result.objectStoreNames
+      if (!names.contains('kv')) r.result.createObjectStore('kv')
+      if (!names.contains('img')) r.result.createObjectStore('img')
+    }
     r.onsuccess = () => res(r.result)
     r.onerror = () => rej(r.error)
   })
+  return dbp
+}
+
+// ------------------------------------------------------------------- overlay images (kept with the file's effects)
+export async function saveImage(id: string, blob: Blob) {
+  try {
+    const db = await idb()
+    await new Promise<void>((res, rej) => {
+      const tx = db.transaction('img', 'readwrite')
+      tx.objectStore('img').put(blob, id)
+      tx.oncomplete = () => res()
+      tx.onerror = () => rej(tx.error)
+    })
+  } catch { /* ignore: the overlay still works until reload */ }
+}
+
+export async function loadImage(id: string): Promise<Blob | null> {
+  try {
+    const db = await idb()
+    return await new Promise((res) => {
+      const r = db.transaction('img').objectStore('img').get(id)
+      r.onsuccess = () => res((r.result as Blob) ?? null)
+      r.onerror = () => res(null)
+    })
+  } catch {
+    return null
+  }
+}
+
+export async function deleteImage(id: string) {
+  try {
+    const db = await idb()
+    db.transaction('img', 'readwrite').objectStore('img').delete(id)
+  } catch { /* ignore */ }
 }
 
 export async function saveFolder(dir: FileSystemDirectoryHandle | null) {

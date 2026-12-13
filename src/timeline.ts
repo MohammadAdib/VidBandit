@@ -11,32 +11,46 @@ export interface Clip extends Range {
   color: string
 }
 
+export type Handle = 'in' | 'out'
+
 export interface TimelineSource {
   fps: number
   frames: number
   frame: number
-  selection: Range | null
+  /** What gets exported: the whole video until the handles are moved. */
+  trim: Range
   clips: Clip[]
   thumbs: Thumbnails | null
   keyInterval: number | null
   label(frame: number, fine: boolean): string
 }
 
+export interface ContextInfo {
+  frame: number
+  clip: Clip | null
+  clientX: number
+  clientY: number
+}
+
 export interface TimelineEvents {
-  /** Playhead moved by the user (ruler scrub, click, overview). */
+  /** Playhead moved by the user (ruler scrub, click, scrollbar). */
   seek(frame: number): void
-  /** Selection changed by dragging; `preview` is the frame under the moving edge. */
-  select(range: Range | null, preview: number | null, done: boolean): void
+  /** Trim changed by dragging; `preview` is the frame under the moving edge. */
+  trim(range: Range, preview: number | null, done: boolean): void
+  /** A trim handle was picked (arrow keys then nudge it) or let go. */
+  handle(which: Handle | null): void
   clip(clip: Clip, open: boolean): void
+  context(info: ContextInfo): void
 }
 
 // Layout, in CSS pixels
-const OV_H = 10
-const RULER_Y = 18
+const RULER_Y = 0
 const RULER_H = 22
 const THUMB_Y = RULER_Y + RULER_H
 const CLIP_GAP = 4
-const EDGE_HIT = 7
+const OV_GAP = 8
+const OV_H = 10
+const GRIP = 12
 const SNAP_PX = 8
 const MAX_PX_PER_FRAME = 220
 
@@ -47,9 +61,10 @@ type Drag =
   | { kind: 'ov'; offset: number }
   | { kind: 'ovscrub' }
   | { kind: 'scrub' }
-  | { kind: 'pending'; x: number; b0: number; inside: boolean }
+  | { kind: 'pan'; x0: number; start0: number }
+  | { kind: 'pending'; x: number; b0: number }
   | { kind: 'range'; fixed: number; last: number }
-  | { kind: 'close' }
+  | { kind: 'handle'; which: Handle; moved: boolean }
   | { kind: 'none' }
 
 /** A zoom in flight: `pps` is the target zoom; the time `t` glides to screen position `x` as it zooms. */
@@ -76,15 +91,18 @@ export class Timeline {
   private drag: Drag | null = null
   private dragX = 0
   private autoRaf = 0
+  /** Playhead when a drag began: the edge being dragged moves the playhead, so it can't be a snap target. */
+  private snapFrame = 0
   private req = { per: 0, exact: false, k0: 0, k1: -1 }
   private anim: ZoomAnim | null = null
   private animRaf = 0
   private animLast = 0
-  private hoverClose = false
   private touches = new Map<number, { x: number; y: number }>()
   private pinch: { d: number; mid: number } | null = null
   thumbH = 54
   clipH = 18
+  /** The trim handle that arrow keys nudge, if one is picked. */
+  activeHandle: Handle | null = null
 
   snapping = true
   showThumbs = true
@@ -105,6 +123,10 @@ export class Timeline {
     })
     c.addEventListener('dblclick', (e) => this.dbl(e))
     c.addEventListener('wheel', (e) => this.wheel(e), { passive: false })
+    // The middle button pans; stop the browser's autoscroll from claiming it.
+    c.addEventListener('mousedown', (e) => e.button === 1 && e.preventDefault())
+    c.addEventListener('auxclick', (e) => e.button === 1 && e.preventDefault())
+    c.addEventListener('contextmenu', (e) => this.context(e))
     new ResizeObserver(() => this.resize()).observe(c)
   }
 
@@ -115,19 +137,26 @@ export class Timeline {
   private get stripH() {
     return this.showThumbs ? this.thumbH : 26
   }
+  private get stripBottom() {
+    return THUMB_Y + this.stripH
+  }
   /** The clips lane only exists once a clip has been kept. */
   private get lane() {
     return this.src.clips.length > 0
   }
   private get clipY() {
-    return THUMB_Y + this.stripH + CLIP_GAP
+    return this.stripBottom + CLIP_GAP
   }
-  /** Bottom of everything the selection and playhead span. */
+  /** Bottom of everything the trim and playhead span. */
   private get bottom() {
-    return this.lane ? this.clipY + this.clipH : THUMB_Y + this.stripH
+    return this.lane ? this.clipY + this.clipH : this.stripBottom
+  }
+  /** The scrollbar runs along the very bottom. */
+  private get ovY() {
+    return this.bottom + OV_GAP
   }
   get height() {
-    return this.bottom + 4
+    return this.ovY + OV_H + 2
   }
   private get minPps() {
     return this.w / Math.max(1e-6, this.length)
@@ -212,10 +241,11 @@ export class Timeline {
     this.animateTo(base * factor, a.t, a.x, tau)
   }
 
-  zoomToRange(r: Range) {
+  /** Glides so `r` is centred and fills `fill` of the width. */
+  zoomToRange(r: Range, fill = 0.8) {
     const len = (r.last - r.first + 1) / this.src.fps
     const t = (r.first + r.last + 1) / 2 / this.src.fps
-    this.animateTo((this.w * 0.8) / Math.max(len, 1 / this.src.fps), t, this.w / 2, 90)
+    this.animateTo((this.w * fill) / Math.max(len, 1 / this.src.fps), t, this.w / 2, 90)
   }
 
   /** Where zooming pivots by default: the playhead, kept where it is on screen, or brought to the centre. */
@@ -313,30 +343,57 @@ export class Timeline {
 
   // ----------------------------------------------------------------- input
   private zone(y: number): 'ov' | 'ruler' | 'thumbs' | 'clips' {
-    if (y < RULER_Y - 2) return 'ov'
     if (y < THUMB_Y) return 'ruler'
-    if (!this.lane || y < this.clipY - CLIP_GAP / 2) return 'thumbs'
-    return 'clips'
+    if (y < this.stripBottom + (this.lane ? CLIP_GAP / 2 : OV_GAP / 2)) return 'thumbs'
+    if (this.lane && y < this.bottom + OV_GAP / 2) return 'clips'
+    return 'ov'
   }
 
-  private selEdges() {
-    const s = this.src.selection
-    if (!s) return null
-    return { a: this.xOf(s.first), b: this.xOf(s.last + 1) }
+  /** Where the two trim grips sit. They point inward, or outward when the trim is too short to hold both. */
+  private grips() {
+    const t = this.src.trim
+    const a = this.xOf(t.first)
+    const b = this.xOf(t.last + 1)
+    const inside = b - a >= GRIP * 2 + 4
+    return {
+      in: inside ? { x0: a, x1: a + GRIP } : { x0: a - GRIP, x1: a },
+      out: inside ? { x0: b - GRIP, x1: b } : { x0: b, x1: b + GRIP },
+      a,
+      b,
+    }
   }
 
-  /** The × that clears the selection: top-right of its visible part, when there's room for it. */
-  private closeBtn() {
-    const e = this.selEdges()
-    if (!e) return null
-    const a = Math.max(0, e.a)
-    const b = Math.min(this.w, e.b)
-    if (b - a < 44) return null
-    return { x: b - 17, y: THUMB_Y + 12, r: 9 }
+  private handleAt(x: number, y: number): Handle | null {
+    if (y < THUMB_Y - 2 || y > this.stripBottom + 2) return null
+    const g = this.grips()
+    const hitIn = x >= g.in.x0 - 4 && x <= g.in.x1 + 4
+    const hitOut = x >= g.out.x0 - 4 && x <= g.out.x1 + 4
+    if (hitIn && hitOut) return Math.abs(x - (g.in.x0 + g.in.x1) / 2) <= Math.abs(x - (g.out.x0 + g.out.x1) / 2) ? 'in' : 'out'
+    return hitIn ? 'in' : hitOut ? 'out' : null
   }
-  private overClose(x: number, y: number) {
-    const c = this.closeBtn()
-    return !!c && Math.hypot(x - c.x, y - c.y) <= c.r + 3
+
+  /** Picks (or lets go of) the handle the arrow keys nudge. */
+  setHandle(which: Handle | null) {
+    if (this.activeHandle === which) return
+    this.activeHandle = which
+    this.on.handle(which)
+    this.invalidate()
+  }
+
+  /** A clip's start or end edge in the clips lane, which picks up like a trim handle. */
+  private clipEdgeAt(x: number): { clip: Clip; which: Handle } | null {
+    let best: { clip: Clip; which: Handle } | null = null
+    let bestD = 6
+    for (const c of this.src.clips) {
+      for (const [which, f] of [['in', c.first], ['out', c.last + 1]] as const) {
+        const d = Math.abs(this.xOf(f) - x)
+        if (d <= bestD) {
+          bestD = d
+          best = { clip: c, which }
+        }
+      }
+    }
+    return best
   }
 
   private clipAt(x: number): Clip | null {
@@ -348,7 +405,7 @@ export class Timeline {
   private snap(b: number, x: number, altKey: boolean) {
     if (!this.snapping || altKey) return b
     const s = this.src
-    const cands = [0, s.frames, s.frame, s.frame + 1]
+    const cands = [0, s.frames, this.snapFrame, this.snapFrame + 1]
     for (const c of s.clips) cands.push(c.first, c.last + 1)
     let best = b
     let bestD = SNAP_PX
@@ -399,14 +456,26 @@ export class Timeline {
 
   private down(e: PointerEvent) {
     if (this.touch(e, 'down')) return
-    if (e.button !== 0 || !this.src.frames) return
+    if (!this.src.frames) return
     const { x, y } = this.pos(e)
+    if (e.button === 1) {
+      // Middle button: grab the timeline and slide it.
+      e.preventDefault()
+      this.canvas.setPointerCapture(e.pointerId)
+      this.stopAnim()
+      this.drag = { kind: 'pan', x0: x, start0: this.viewStart }
+      this.canvas.style.cursor = 'grabbing'
+      return
+    }
+    if (e.button !== 0) return
     this.canvas.setPointerCapture(e.pointerId)
     this.dragX = x
     this.hoverX = null
     this.stopAnim()
+    this.snapFrame = this.src.frame
     const zone = this.zone(y)
     if (zone === 'ov') {
+      this.setHandle(null)
       const a = (this.viewStart / this.length) * this.w
       const b = ((this.viewStart + this.visible) / this.length) * this.w
       if (x >= a - 4 && x <= b + 4 && !this.fitted) {
@@ -418,36 +487,42 @@ export class Timeline {
       return
     }
     if (zone === 'ruler') {
+      this.setHandle(null)
       this.drag = { kind: 'scrub' }
       this.on.seek(this.frameAtX(x))
       this.startAuto()
       return
     }
-    if (this.overClose(x, y)) {
-      this.drag = { kind: 'close' }
+    const t = this.src.trim
+    const hit = this.handleAt(x, y)
+    if (hit) {
+      this.setHandle(hit)
+      this.drag = { kind: 'handle', which: hit, moved: false }
+      this.on.seek(hit === 'in' ? t.first : t.last)
+      this.startAuto()
       return
     }
-    const sel = this.src.selection
-    const edges = this.selEdges()
-    if (sel && edges) {
-      const da = Math.abs(x - edges.a)
-      const db = Math.abs(x - edges.b)
-      if (Math.min(da, db) <= EDGE_HIT) {
-        // Grab the nearer edge; the other edge stays put.
-        this.drag = da < db ? { kind: 'range', fixed: sel.last + 1, last: sel.first } : { kind: 'range', fixed: sel.first, last: sel.last + 1 }
-        this.startAuto()
-        return
-      }
-    }
+    this.setHandle(null)
     if (e.shiftKey) {
+      // Shift-click moves whichever end of the trim is nearer.
       const b = this.snap(this.boundaryAtX(x), x, e.altKey)
-      const fixed = sel ? (Math.abs(b - sel.first) < Math.abs(b - (sel.last + 1)) ? sel.last + 1 : sel.first) : this.src.frame
+      const fixed = Math.abs(b - t.first) < Math.abs(b - (t.last + 1)) ? t.last + 1 : t.first
       this.drag = { kind: 'range', fixed, last: b }
       this.applyRange(b, false)
       this.startAuto()
       return
     }
     if (zone === 'clips') {
+      // A clip's edge: select the clip, then its edge behaves exactly like a trim handle.
+      const edge = this.clipEdgeAt(x)
+      if (edge) {
+        this.on.clip(edge.clip, false)
+        this.setHandle(edge.which)
+        this.drag = { kind: 'handle', which: edge.which, moved: false }
+        this.on.seek(edge.which === 'in' ? edge.clip.first : edge.clip.last)
+        this.startAuto()
+        return
+      }
       const c = this.clipAt(x)
       if (c) {
         this.on.clip(c, false)
@@ -455,9 +530,7 @@ export class Timeline {
         return
       }
     }
-    const f = this.frameAtX(x)
-    const inside = !!sel && f >= sel.first && f <= sel.last
-    this.drag = { kind: 'pending', x, b0: this.snap(this.boundaryAtX(x), x, e.altKey), inside }
+    this.drag = { kind: 'pending', x, b0: this.snap(this.boundaryAtX(x), x, e.altKey) }
   }
 
   private move(e: PointerEvent) {
@@ -466,8 +539,7 @@ export class Timeline {
     this.dragX = x
     const d = this.drag
     if (!d) {
-      this.hoverClose = this.overClose(x, y)
-      this.hoverX = y >= RULER_Y - 2 && !this.hoverClose ? x : null
+      this.hoverX = y < this.bottom + 2 ? x : null
       this.updateCursor(x, y)
       this.invalidate()
       return
@@ -478,7 +550,11 @@ export class Timeline {
   private dragMove(x: number, altKey = false) {
     const d = this.drag
     if (!d) return
-    if (d.kind === 'ov') {
+    if (d.kind === 'pan') {
+      this.viewStart = d.start0 - (x - d.x0) / this.pps
+      this.clampView()
+      this.changed()
+    } else if (d.kind === 'ov') {
       this.viewStart = ((x - d.offset) / this.w) * this.length
       this.clampView()
       this.changed()
@@ -498,20 +574,30 @@ export class Timeline {
       const b = this.snap(this.boundaryAtX(x), x, altKey)
       d.last = b
       this.applyRange(b, false)
+    } else if (d.kind === 'handle') {
+      const t = this.src.trim
+      const b = this.snap(this.boundaryAtX(x), x, altKey)
+      d.moved = true
+      if (d.which === 'in') {
+        const first = Math.min(b, t.last)
+        this.on.trim({ first, last: t.last }, first, false)
+      } else {
+        const last = Math.max(t.first, Math.min(this.src.frames - 1, b - 1))
+        this.on.trim({ first: t.first, last }, last, false)
+      }
     }
   }
 
   private applyRange(moving: number, done: boolean) {
     const d = this.drag
     if (!d || d.kind !== 'range') return
-    let a = d.fixed
+    const a = d.fixed
     let b = moving
     if (a === b) b = a + (this.boundaryAtX(this.dragX) >= a ? 1 : -1)
     if (b < 0) b = 1
     const first = Math.max(0, Math.min(a, b))
     const last = Math.min(this.src.frames - 1, Math.max(a, b) - 1)
-    const preview = b > a ? last : first
-    this.on.select({ first, last }, preview, done)
+    this.on.trim({ first, last }, b > a ? last : first, done)
   }
 
   private up(e: PointerEvent) {
@@ -527,17 +613,13 @@ export class Timeline {
     if (this.canvas.hasPointerCapture(e.pointerId)) this.canvas.releasePointerCapture(e.pointerId)
     if (!d) return
     const { x, y } = this.pos(e)
-    if (d.kind === 'close') {
-      if (this.overClose(x, y)) this.on.select(null, null, true)
-    } else if (d.kind === 'pending') {
-      // A plain click outside the selection lets go of it, like clicking off a text selection.
-      if (!d.inside && this.src.selection) this.on.select(null, null, true)
-      this.on.seek(this.frameAtX(x))
-    } else if (d.kind === 'range') {
+    if (d.kind === 'pending') this.on.seek(this.frameAtX(x))
+    else if (d.kind === 'range') {
       this.drag = d
       this.applyRange(d.last, true)
       this.drag = null
-    }
+    } else if (d.kind === 'handle' && d.moved) this.on.trim(this.src.trim, null, true)
+    this.updateCursor(x, y)
     this.invalidate()
   }
 
@@ -549,18 +631,27 @@ export class Timeline {
     }
   }
 
+  private context(e: MouseEvent) {
+    e.preventDefault()
+    if (!this.src.frames || this.drag) return
+    const { x, y } = this.pos(e)
+    const zone = this.zone(y)
+    this.on.context({
+      frame: zone === 'ov' ? Math.min(this.src.frames - 1, Math.floor((x / this.w) * this.src.frames)) : this.frameAtX(x),
+      clip: zone === 'clips' ? this.clipAt(x) : null,
+      clientX: e.clientX,
+      clientY: e.clientY,
+    })
+  }
+
   private updateCursor(x: number, y: number) {
     const zone = this.zone(y)
     let cur = 'default'
     if (zone === 'ov') cur = this.fitted ? 'pointer' : 'grab'
     else if (zone === 'ruler') cur = 'col-resize'
-    else if (this.overClose(x, y)) cur = 'pointer'
-    else {
-      const edges = this.selEdges()
-      if (edges && Math.min(Math.abs(x - edges.a), Math.abs(x - edges.b)) <= EDGE_HIT) cur = 'ew-resize'
-      else if (zone === 'clips' && this.clipAt(x)) cur = 'pointer'
-      else cur = 'crosshair'
-    }
+    else if (this.handleAt(x, y) || (zone === 'clips' && this.clipEdgeAt(x))) cur = 'ew-resize'
+    else if (zone === 'clips' && this.clipAt(x)) cur = 'pointer'
+    else cur = 'crosshair'
     this.canvas.style.cursor = cur
   }
 
@@ -634,18 +725,17 @@ export class Timeline {
     ctx.clearRect(0, 0, w, h)
     const s = this.src
     if (!s.frames) return
-    this.drawOverview()
     this.drawRuler()
     this.drawThumbs()
     if (this.lane) this.drawClips()
-    this.drawSelection()
+    this.drawTrim()
+    this.drawOverview()
     this.drawPlayhead()
     this.drawHover()
   }
 
-  private rr(x: number, y: number, w: number, h: number, r: number) {
+  private rr(x: number, y: number, w: number, h: number, r: number | number[]) {
     const c = this.ctx
-    r = Math.max(0, Math.min(r, w / 2, h / 2))
     c.beginPath()
     c.roundRect(x, y, w, h, r)
   }
@@ -653,32 +743,33 @@ export class Timeline {
   private drawOverview() {
     const { ctx, w } = this
     const s = this.src
-    this.rr(0, 0, w, OV_H, OV_H / 2)
+    const y = this.ovY
+    this.rr(0, y, w, OV_H, OV_H / 2)
     ctx.fillStyle = 'rgba(255,255,255,.06)'
     ctx.fill()
     for (const c of s.clips) {
       ctx.fillStyle = c.color
       ctx.globalAlpha = 0.75
-      ctx.fillRect(this.ovX(c.first), 2, Math.max(2, this.ovX(c.last + 1) - this.ovX(c.first)), OV_H - 4)
+      ctx.fillRect(this.ovX(c.first), y + 2, Math.max(2, this.ovX(c.last + 1) - this.ovX(c.first)), OV_H - 4)
     }
     ctx.globalAlpha = 1
-    if (s.selection) {
-      ctx.fillStyle = ACCENT
-      ctx.fillRect(this.ovX(s.selection.first), 1, Math.max(2, this.ovX(s.selection.last + 1) - this.ovX(s.selection.first)), OV_H - 2)
+    const t = s.trim
+    if (t.first > 0 || t.last < s.frames - 1) {
+      ctx.fillStyle = 'rgba(94,231,255,.55)'
+      ctx.fillRect(this.ovX(t.first), y + 1, Math.max(2, this.ovX(t.last + 1) - this.ovX(t.first)), OV_H - 2)
     }
     if (!this.fitted) {
       const a = (this.viewStart / this.length) * w
-      const bw = Math.max(6, (this.visible / this.length) * w)
-      this.rr(a, 0, bw, OV_H, 4)
-      ctx.fillStyle = 'rgba(255,255,255,.14)'
+      const bw = Math.max(8, (this.visible / this.length) * w)
+      this.rr(a, y, bw, OV_H, 4)
+      ctx.fillStyle = 'rgba(255,255,255,.16)'
       ctx.fill()
-      ctx.strokeStyle = 'rgba(255,255,255,.55)'
+      ctx.strokeStyle = 'rgba(255,255,255,.6)'
       ctx.lineWidth = 1
       ctx.stroke()
     }
-    const px = this.ovX(s.frame)
     ctx.fillStyle = '#fff'
-    ctx.fillRect(Math.round(px) - 1, 0, 2, OV_H)
+    ctx.fillRect(Math.round(this.ovX(s.frame)) - 1, y, 2, OV_H)
   }
 
   private drawRuler() {
@@ -823,7 +914,7 @@ export class Timeline {
     ctx.font = "600 10.5px ui-sans-serif, system-ui, 'Segoe UI', sans-serif"
     ctx.textBaseline = 'middle'
     ctx.textAlign = 'left'
-    const sel = s.selection
+    const sel = s.trim
     for (const c of s.clips) {
       const x0 = this.xOf(c.first)
       const x1 = this.xOf(c.last + 1)
@@ -834,7 +925,7 @@ export class Timeline {
       ctx.globalAlpha = 0.85
       ctx.fill()
       ctx.globalAlpha = 1
-      if (sel && sel.first === c.first && sel.last === c.last) {
+      if (sel.first === c.first && sel.last === c.last) {
         ctx.strokeStyle = '#fff'
         ctx.lineWidth = 1.5
         ctx.stroke()
@@ -851,51 +942,64 @@ export class Timeline {
     }
   }
 
-  private drawSelection() {
-    const s = this.src.selection
-    if (!s) return
+  /** The trim: a bright frame with a grip at each end; everything outside it is dimmed. */
+  private drawTrim() {
     const { ctx, w } = this
-    const a = this.xOf(s.first)
-    const b = this.xOf(s.last + 1)
-    if (b < -20 || a > w + 20) return
-    const top = RULER_Y
-    const bottom = this.bottom
-    ctx.fillStyle = 'rgba(94,231,255,.13)'
-    ctx.fillRect(a, top, b - a, bottom - top)
-    ctx.fillStyle = 'rgba(94,231,255,.35)'
-    ctx.fillRect(a, RULER_Y + RULER_H - 3, b - a, 3)
+    const s = this.src
+    const t = s.trim
+    const g = this.grips()
+    const top = THUMB_Y
+    const sb = this.stripBottom
+    ctx.fillStyle = 'rgba(6,7,10,.66)'
+    if (g.a > 0) ctx.fillRect(0, top, Math.min(g.a, w), sb - top)
+    if (g.b < w) ctx.fillRect(Math.max(0, g.b), top, w - Math.max(0, g.b), sb - top)
+
+    const x0 = Math.max(-GRIP, g.a)
+    const x1 = Math.min(w + GRIP, g.b)
     ctx.fillStyle = ACCENT
-    ctx.fillRect(Math.round(a) - 1, top, 2, bottom - top)
-    ctx.fillRect(Math.round(b) - 1, top, 2, bottom - top)
-    // Grips
-    const gy = THUMB_Y + this.stripH / 2 - 11
-    for (const x of [a, b]) {
-      this.rr(x - 4, gy, 8, 22, 4)
-      ctx.fillStyle = '#fff'
-      ctx.fill()
-      ctx.fillStyle = 'rgba(10,11,16,.5)'
-      ctx.fillRect(x - 1, gy + 6, 2, 10)
+    if (x1 > x0) {
+      ctx.fillRect(x0, top, x1 - x0, 2)
+      ctx.fillRect(x0, sb - 2, x1 - x0, 2)
     }
-    const c = this.closeBtn()
-    if (c) {
-      ctx.beginPath()
-      ctx.arc(c.x, c.y, c.r, 0, Math.PI * 2)
-      ctx.fillStyle = this.hoverClose ? '#fff' : 'rgba(10,11,16,.78)'
+    // Faint guides up through the ruler, so the times line up.
+    ctx.fillStyle = 'rgba(94,231,255,.45)'
+    for (const x of [g.a, g.b]) if (x >= -1 && x <= w + 1) ctx.fillRect(Math.round(x) - 0.5, RULER_Y + 4, 1, THUMB_Y - RULER_Y - 4)
+
+    for (const which of ['in', 'out'] as const) {
+      const r = g[which]
+      if (r.x1 < -2 || r.x0 > w + 2) continue
+      const active = this.activeHandle === which
+      // Rounded on the outside, so each grip reads as a bracket.
+      const radii = which === 'in' ? [5, 0, 0, 5] : [0, 5, 5, 0]
+      if (active) {
+        ctx.shadowColor = 'rgba(94,231,255,.9)'
+        ctx.shadowBlur = 10
+      }
+      this.rr(r.x0, top, GRIP, sb - top, radii)
+      ctx.fillStyle = active ? '#fff' : ACCENT
       ctx.fill()
-      ctx.strokeStyle = this.hoverClose ? '#fff' : 'rgba(94,231,255,.7)'
-      ctx.lineWidth = 1
-      ctx.stroke()
-      const d = 3.5
+      ctx.shadowBlur = 0
+      // Chevron
+      const cx = (r.x0 + r.x1) / 2
+      const cy = (top + sb) / 2
+      const d = which === 'in' ? 1 : -1
       ctx.beginPath()
-      ctx.moveTo(c.x - d, c.y - d)
-      ctx.lineTo(c.x + d, c.y + d)
-      ctx.moveTo(c.x + d, c.y - d)
-      ctx.lineTo(c.x - d, c.y + d)
-      ctx.strokeStyle = this.hoverClose ? '#0a0b10' : '#fff'
-      ctx.lineWidth = 1.75
+      ctx.moveTo(cx + 2 * d, cy - 5)
+      ctx.lineTo(cx - 2 * d, cy)
+      ctx.lineTo(cx + 2 * d, cy + 5)
+      ctx.strokeStyle = '#0a0b10'
+      ctx.lineWidth = 2
       ctx.lineCap = 'round'
+      ctx.lineJoin = 'round'
       ctx.stroke()
       ctx.lineCap = 'butt'
+    }
+
+    // The picked handle shows its frame, since the arrow keys are now moving it.
+    if (this.activeHandle) {
+      const f = this.activeHandle === 'in' ? t.first : t.last
+      const x = this.activeHandle === 'in' ? g.a : g.b
+      if (x >= -1 && x <= w + 1) this.bubble(x, `${this.activeHandle === 'in' ? 'Start' : 'End'} ${s.label(f, true)}`, true)
     }
   }
 
@@ -926,28 +1030,35 @@ export class Timeline {
     ctx.fill()
   }
 
+  private bubble(x: number, text: string, accent = false) {
+    const { ctx } = this
+    ctx.font = MONO
+    const tw = ctx.measureText(text).width + 12
+    let bx = x + 8
+    if (bx + tw > this.w) bx = x - 8 - tw
+    bx = Math.max(0, bx)
+    this.rr(bx, RULER_Y + 1, tw, RULER_H - 2, 6)
+    ctx.fillStyle = accent ? ACCENT : 'rgba(14,16,22,.95)'
+    ctx.fill()
+    if (!accent) {
+      ctx.strokeStyle = 'rgba(255,255,255,.14)'
+      ctx.lineWidth = 1
+      ctx.stroke()
+    }
+    ctx.fillStyle = accent ? '#061016' : '#e8ebf2'
+    ctx.textBaseline = 'middle'
+    ctx.textAlign = 'left'
+    ctx.fillText(text, bx + 6, RULER_Y + RULER_H / 2)
+  }
+
   private drawHover() {
     if (this.hoverX == null || this.drag) return
     const { ctx } = this
     const x = this.hoverX
     const f = this.frameAtX(x)
     const fx = this.xOf(f)
-    const bottom = this.bottom
     ctx.fillStyle = 'rgba(255,255,255,.35)'
-    ctx.fillRect(Math.round(this.pxPerFrame >= 4 ? fx : x), RULER_Y, 1, bottom - RULER_Y)
-    const text = this.src.label(f, true)
-    ctx.font = MONO
-    const tw = ctx.measureText(text).width + 12
-    let bx = x + 8
-    if (bx + tw > this.w) bx = x - 8 - tw
-    this.rr(bx, RULER_Y + 1, tw, RULER_H - 2, 6)
-    ctx.fillStyle = 'rgba(14,16,22,.95)'
-    ctx.fill()
-    ctx.strokeStyle = 'rgba(255,255,255,.14)'
-    ctx.stroke()
-    ctx.fillStyle = '#e8ebf2'
-    ctx.textBaseline = 'middle'
-    ctx.textAlign = 'left'
-    ctx.fillText(text, bx + 6, RULER_Y + RULER_H / 2)
+    ctx.fillRect(Math.round(this.pxPerFrame >= 4 ? fx : x), RULER_Y, 1, this.bottom - RULER_Y)
+    if (!this.activeHandle) this.bubble(x, this.src.label(f, true))
   }
 }
