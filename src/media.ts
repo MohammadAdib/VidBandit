@@ -148,7 +148,7 @@ export class Thumbnails {
   private cache = new Map<number, CanvasImageSource>()
   /** Zoomed-out slots point at the key frame that stands in for them. */
   private alias = new Map<number, number>()
-  private want: { frames: number[]; exact: boolean } | null = null
+  private want: { groups: number[][]; exact: boolean } | null = null
   private running = false
   private gen = 0
   onReady: () => void = () => {}
@@ -160,15 +160,20 @@ export class Thumbnails {
     this.sink = new CanvasSink(media.video, { width: this.width, height, fit: 'cover' })
   }
 
+  /** The frame itself if decoded, else the key frame standing in for it. */
   get(frame: number): CanvasImageSource | undefined {
+    const own = this.cache.get(frame)
+    if (own) return own
     const k = this.alias.get(frame)
-    return this.cache.get(k ?? frame)
+    return k == null ? undefined : this.cache.get(k)
   }
 
-  /** Replaces the outstanding request; frames should be ordered by priority. */
-  request(frames: number[], exact: boolean) {
-    const missing = frames.filter((f) => !this.get(f))
-    this.want = missing.length ? { frames: missing, exact } : null
+  /** Replaces the outstanding request. Groups are decoded in order (each in time order): visible slots first. */
+  request(groups: number[][], exact: boolean) {
+    // Zoomed in, a key-frame stand-in isn't good enough: each slot wants its own frame.
+    const has = (f: number) => (exact ? this.cache.has(f) : !!this.get(f))
+    const missing = groups.map((g) => g.filter((f) => !has(f))).filter((g) => g.length)
+    this.want = missing.length ? { groups: missing, exact } : null
     this.gen++
     if (!this.running) void this.run()
   }
@@ -177,11 +182,14 @@ export class Thumbnails {
     this.running = true
     try {
       while (this.want) {
-        const { frames, exact } = this.want
+        const { groups, exact } = this.want
         this.want = null
         const gen = this.gen
-        if (exact) await this.decodeExact(frames, gen)
-        else await this.decodeKeys(frames, gen)
+        for (const g of groups) {
+          if (gen !== this.gen) break
+          if (exact) await this.decodeExact(g, gen)
+          else await this.decodeKeys(g, gen)
+        }
       }
     } catch (e) {
       console.warn('Thumbnail decode failed', e)
@@ -194,34 +202,59 @@ export class Thumbnails {
     return this.media.info.start + (f + 0.5) / this.media.info.fps
   }
 
+  /** Zoomed out: each slot shows the key frame at or before it, which decodes on its own (no run-up). */
   private async decodeKeys(frames: number[], gen: number) {
     const { fps, start } = this.media.info
+    const keys = new Map<number, { ts: number; frames: number[] }>()
+    let aliased = false
     for (const f of frames) {
-      if (gen !== this.gen) return
       if (this.get(f)) continue
       const key = await this.media.packets.getKeyPacket(this.frameTime(f), { metadataOnly: true })
+      if (gen !== this.gen) return
       if (!key) continue
       const kf = Math.max(0, Math.round((key.timestamp - start) * fps))
-      if (!this.cache.has(kf)) {
-        const c = await this.sink.getCanvas(key.timestamp)
-        if (!c) continue
-        this.put(kf, c.canvas as CanvasImageSource)
+      if (this.cache.has(kf)) {
+        this.alias.set(f, kf)
+        aliased = true
+        continue
       }
-      this.alias.set(f, kf)
-      this.onReady()
+      const e = keys.get(kf)
+      if (e) e.frames.push(f)
+      else keys.set(kf, { ts: key.timestamp, frames: [f] })
     }
+    if (aliased) this.onReady()
+    // One decoder for the whole batch, rather than spinning one up per thumbnail.
+    const list = [...keys].sort((a, b) => a[0] - b[0])
+    await this.decodeBatch(
+      list.map(([, e]) => e.ts),
+      (i, img) => {
+        const [kf, e] = list[i]
+        this.put(kf, img)
+        for (const f of e.frames) this.alias.set(f, kf)
+      },
+      gen,
+    )
   }
 
   private async decodeExact(frames: number[], gen: number) {
     const sorted = [...new Set(frames)].sort((a, b) => a - b)
+    await this.decodeBatch(
+      sorted.map((f) => this.frameTime(f)),
+      (i, img) => this.put(sorted[i], img),
+      gen,
+    )
+  }
+
+  private async decodeBatch(times: number[], store: (i: number, img: CanvasImageSource) => void, gen: number) {
+    if (!times.length) return
     let i = 0
     let last = performance.now()
-    for await (const c of this.sink.canvasesAtTimestamps(sorted.map((f) => this.frameTime(f)))) {
+    for await (const c of this.sink.canvasesAtTimestamps(times)) {
       if (gen !== this.gen) return
-      const f = sorted[i++]
-      if (c) this.put(f, c.canvas as CanvasImageSource)
+      if (c) store(i, c.canvas as CanvasImageSource)
+      i++
       // Batch repaints: a dense filmstrip can decode hundreds of frames a second.
-      if (performance.now() - last > 50) {
+      if (performance.now() - last > 40) {
         last = performance.now()
         this.onReady()
       }

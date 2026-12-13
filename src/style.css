@@ -323,16 +323,32 @@ body:not(.has-media) .needs-media { display: none !important; }
 .tc { display: flex; align-items: baseline; gap: 6px; padding: 0 8px; font: 500 15px var(--mono); white-space: nowrap; letter-spacing: -.01em; }
 .tc .dur { color: var(--dim); font-size: 12px; }
 .tc .fno { font-size: 11px; color: var(--muted); padding: 2px 6px; border-radius: 6px; background: rgba(255,255,255,.06); margin-left: 2px; }
-.inout { display: flex; flex: none; align-items: center; gap: 2px; padding: 3px; border-radius: 11px; background: rgba(0,0,0,.22); border: 1px solid var(--line); }
-.inout .btn { height: 28px !important; padding: 0 8px; font: 500 11.5px var(--mono); gap: 6px; border-radius: 8px; }
-.inout .btn i { font: 700 10px var(--font); font-style: normal; color: var(--accent); letter-spacing: .04em; }
-.inout .btn.unset { color: var(--dim); }
-.inout .len { font: 600 11.5px var(--mono); color: var(--accent); padding: 0 8px; white-space: nowrap; }
-.inout .len:empty { display: none; }
+/* Middle of the transport: the selection chip, or a hint while nothing is selected. */
+.transport .mid { flex: 1; min-width: 0; display: flex; justify-content: center; padding: 0 8px; }
+.hint { color: var(--dim); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hint b { color: var(--muted); font-weight: 600; }
+.sel {
+  display: flex; align-items: center; gap: 2px; padding: 2px; min-width: 0; border-radius: 11px;
+  background: rgba(94,231,255,.08); border: 1px solid rgba(94,231,255,.35); animation: pop .16s ease-out;
+}
+.sel[hidden], .hint[hidden] { display: none; }
+.transport .sel .btn { width: 28px; height: 28px; border-radius: 8px; color: var(--accent); }
+.transport .sel .btn svg { width: 15px; height: 15px; }
+.transport .sel .btn:hover { background: rgba(94,231,255,.14); }
+.transport .sel .sel-x { color: var(--text); }
+.transport .sel .sel-x:hover { background: rgba(255,255,255,.14); }
+.sel-times { display: flex; align-items: center; min-width: 0; overflow: hidden; }
+.sel-t { border: 0; background: none; color: var(--text); font: 500 11.5px var(--mono); padding: 4px 5px; border-radius: 6px; cursor: pointer; white-space: nowrap; }
+.sel-t:hover { background: rgba(255,255,255,.08); }
+.sel .arrow { color: var(--dim); font-size: 11px; }
+.sel-len { font: 600 11.5px var(--mono); color: var(--accent); padding: 0 6px 0 4px; white-space: nowrap; }
+.brand button.badge { border: 0; cursor: pointer; transition: background .15s; }
+.brand button.badge:hover, .brand button.badge.on { background: rgba(94,231,255,.24); }
+.transport .btn.fit { gap: 6px; padding: 0 9px; font: 600 11.5px var(--mono); color: var(--muted); }
+.transport .btn.fit:disabled { opacity: .35; }
 .badge-mute { font: 700 9.5px var(--font); letter-spacing: .05em; padding: 2px 5px; border-radius: 5px; background: rgba(255,255,255,.22); }
 .tl-wrap { padding: 2px 12px 0; position: relative; }
 .tl-canvas { display: block; width: 100%; touch-action: none; }
-.zoom-readout { font: 11px var(--mono); color: var(--dim); min-width: 62px; text-align: center; white-space: nowrap; }
 .menu.up { top: auto; bottom: calc(100% + 8px); }
 .menu.narrow { min-width: 120px; }
 .menu button.active b { color: var(--accent); }
@@ -380,11 +396,10 @@ body:not(.has-media) .needs-media { display: none !important; }
 .job .btn svg { width: 13px; height: 13px; }
 .job.queued .bar i { background: rgba(255,255,255,.2); }
 
-/* Transport sheds its least-used controls as the window narrows, then wraps. */
-@media (min-width: 761px) and (max-width: 1360px) { .transport .w1 { display: none; } }
-@media (min-width: 761px) and (max-width: 1180px) { .transport .w2 { display: none; } }
-@media (min-width: 761px) and (max-width: 1000px) { .transport .w3 { display: none; } }
-@media (min-width: 761px) and (max-width: 900px) { .transport { flex-wrap: wrap; row-gap: 2px; } }
+/* Transport sheds its least-used bits as the window narrows. */
+@media (max-width: 1280px) { .transport .w1 { display: none; } }
+@media (max-width: 1060px) { .transport .w2 { display: none; } }
+@media (min-width: 761px) and (max-width: 900px) { .sel-times, .sel .arrow { display: none; } }
 
 @media (max-width: 760px) {
   .brand .title { max-width: 28vw; }
@@ -398,6 +413,8 @@ body:not(.has-media) .needs-media { display: none !important; }
   .panel.closed { transform: translateY(calc(100% + var(--tl-h) + 40px)); }
   .panel-open .player { right: 12px; }
   .transport { overflow-x: auto; scrollbar-width: none; }
-  .transport .hide-sm, .tc .dur, .zoom-readout { display: none; }
+  .transport .hide-sm, .tc .dur, .hint, .sel-times { display: none; }
+  .transport .mid { flex: none; padding: 0 4px; }
+  .sel { flex: none; }
   .jobs { left: 8px; right: 8px; width: auto; }
 }

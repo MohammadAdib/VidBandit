@@ -47,9 +47,18 @@ type Drag =
   | { kind: 'ov'; offset: number }
   | { kind: 'ovscrub' }
   | { kind: 'scrub' }
-  | { kind: 'pending'; x: number; b0: number }
+  | { kind: 'pending'; x: number; b0: number; inside: boolean }
   | { kind: 'range'; fixed: number; last: number }
+  | { kind: 'close' }
   | { kind: 'none' }
+
+/** A zoom in flight: `pps` is the target zoom; the time `t` glides to screen position `x` as it zooms. */
+interface ZoomAnim {
+  pps: number
+  t: number
+  x: number
+  tau: number
+}
 
 export class Timeline {
   readonly canvas = document.createElement('canvas')
@@ -67,13 +76,16 @@ export class Timeline {
   private drag: Drag | null = null
   private dragX = 0
   private autoRaf = 0
-  private thumbSig = ''
+  private req = { per: 0, exact: false, k0: 0, k1: -1 }
+  private anim: ZoomAnim | null = null
+  private animRaf = 0
+  private animLast = 0
+  private hoverClose = false
   private touches = new Map<number, { x: number; y: number }>()
   private pinch: { d: number; mid: number } | null = null
   thumbH = 54
   clipH = 18
 
-  wheelMode: 'zoom' | 'scroll' = 'zoom'
   snapping = true
   showThumbs = true
   onView: () => void = () => {}
@@ -100,11 +112,22 @@ export class Timeline {
   private get length() {
     return this.src.frames / this.src.fps
   }
+  private get stripH() {
+    return this.showThumbs ? this.thumbH : 26
+  }
+  /** The clips lane only exists once a clip has been kept. */
+  private get lane() {
+    return this.src.clips.length > 0
+  }
   private get clipY() {
-    return THUMB_Y + (this.showThumbs ? this.thumbH : 26) + CLIP_GAP
+    return THUMB_Y + this.stripH + CLIP_GAP
+  }
+  /** Bottom of everything the selection and playhead span. */
+  private get bottom() {
+    return this.lane ? this.clipY + this.clipH : THUMB_Y + this.stripH
   }
   get height() {
-    return this.clipY + this.clipH + 4
+    return this.bottom + 4
   }
   private get minPps() {
     return this.w / Math.max(1e-6, this.length)
@@ -143,7 +166,7 @@ export class Timeline {
     this.canvas.height = Math.round(this.h * dpr)
     if (wasFitted) this.fit()
     else this.clampView()
-    this.thumbSig = ''
+    this.req.per = 0
     this.draw()
   }
 
@@ -152,7 +175,8 @@ export class Timeline {
   }
 
   reset() {
-    this.thumbSig = ''
+    this.req.per = 0
+    this.stopAnim()
     this.fit()
   }
 
@@ -164,38 +188,92 @@ export class Timeline {
     this.fitted = this.pps <= this.minPps * 1.0001
   }
 
-  fit() {
+  /** Shows the whole video; `animate` glides there instead of jumping. */
+  fit(animate = false) {
+    if (animate && this.src.frames) {
+      const a = this.playheadAnchor()
+      return this.animateTo(this.minPps, a.t, a.x, 90)
+    }
+    this.stopAnim()
     this.pps = this.minPps
     this.viewStart = 0
     this.fitted = true
     this.changed()
   }
 
-  /** Zoom by `factor` keeping the time under `x` (default: the playhead, or the centre) fixed. */
-  zoomBy(factor: number, x?: number) {
-    if (x == null) {
-      const px = this.xOf(this.src.frame)
-      x = px >= 0 && px <= this.w ? px : this.w / 2
-    }
-    const t = this.viewStart + x / this.pps
-    this.pps = Math.max(this.minPps, Math.min(this.maxPps, this.pps * factor))
-    this.viewStart = t - x / this.pps
-    this.clampView()
-    this.changed()
+  /**
+   * Smoothly zooms by `factor`. The playhead stays put on screen (or glides to the centre if it was off screen);
+   * pass `mouseX` to hold the time under the pointer instead. `tau` is the easing time constant in ms.
+   */
+  zoomBy(factor: number, mouseX?: number, tau = 90) {
+    if (!this.src.frames) return
+    const base = this.anim ? this.anim.pps : this.pps
+    const a = mouseX == null ? this.playheadAnchor() : { t: this.viewStart + mouseX / this.pps, x: mouseX }
+    this.animateTo(base * factor, a.t, a.x, tau)
   }
 
   zoomToRange(r: Range) {
     const len = (r.last - r.first + 1) / this.src.fps
-    this.pps = (this.w * 0.8) / Math.max(len, 1 / this.src.fps)
+    const t = (r.first + r.last + 1) / 2 / this.src.fps
+    this.animateTo((this.w * 0.8) / Math.max(len, 1 / this.src.fps), t, this.w / 2, 90)
+  }
+
+  /** Where zooming pivots by default: the playhead, kept where it is on screen, or brought to the centre. */
+  private playheadAnchor() {
+    const t = this.src.frame / this.src.fps
+    if (this.anim && Math.abs(this.anim.t - t) < 1e-9) return { t, x: this.anim.x }
+    const x = (t - this.viewStart) * this.pps
+    return { t, x: x >= 0 && x <= this.w ? x : this.w / 2 }
+  }
+
+  private animateTo(pps: number, t: number, x: number, tau: number) {
+    this.anim = { pps: Math.max(this.minPps, Math.min(this.maxPps, pps)), t, x, tau }
+    if (!this.animRaf) {
+      this.animLast = performance.now()
+      this.animRaf = requestAnimationFrame(this.animTick)
+    }
+  }
+
+  private animTick = (now: number) => {
+    this.animRaf = 0
+    if (!this.anim) return
+    const dt = Math.max(1, Math.min(50, now - this.animLast))
+    this.animLast = now
+    this.stepAnim(1 - Math.exp(-dt / this.anim.tau))
+    // Paint in this same frame rather than queueing another one behind it.
+    if (this.raf) {
+      cancelAnimationFrame(this.raf)
+      this.draw()
+    }
+    if (this.anim) this.animRaf = requestAnimationFrame(this.animTick)
+  }
+
+  /** Eases zoom (in log space) and the anchor's screen position toward the target by fraction `k`. */
+  private stepAnim(k: number) {
+    const a = this.anim
+    if (!a) return
+    const p0 = this.pps
+    const s0 = this.viewStart
+    const curX = (a.t - s0) * p0
+    const pps = Math.abs(Math.log(a.pps / p0)) < 0.002 ? a.pps : p0 * (a.pps / p0) ** k
+    const x = Math.abs(a.x - curX) < 0.5 ? a.x : curX + (a.x - curX) * k
+    this.pps = pps
+    this.viewStart = a.t - x / pps
     this.clampView()
-    this.viewStart = (r.first + r.last + 1) / 2 / this.src.fps - this.visible / 2
-    this.clampView()
+    // Done once the zoom has landed and the anchor has arrived (or can't move further because of an edge).
+    if (this.pps === a.pps && (x === a.x || Math.abs(this.viewStart - s0) * this.pps < 0.05)) this.anim = null
     this.changed()
+  }
+
+  private stopAnim() {
+    this.anim = null
+    cancelAnimationFrame(this.animRaf)
+    this.animRaf = 0
   }
 
   /** Brings a frame into view: `page` jumps a screen ahead (playback), otherwise scrolls just enough. */
   follow(frame: number, page: boolean) {
-    if (this.fitted || this.drag) return
+    if (this.fitted || this.drag || this.anim) return
     const t = frame / this.src.fps
     const margin = this.visible * 0.08
     if (t >= this.viewStart + margin && t <= this.viewStart + this.visible - margin) return
@@ -207,6 +285,7 @@ export class Timeline {
   }
 
   centerOn(frame: number) {
+    this.stopAnim()
     this.viewStart = frame / this.src.fps - this.visible / 2
     this.clampView()
     this.changed()
@@ -236,7 +315,7 @@ export class Timeline {
   private zone(y: number): 'ov' | 'ruler' | 'thumbs' | 'clips' {
     if (y < RULER_Y - 2) return 'ov'
     if (y < THUMB_Y) return 'ruler'
-    if (y < this.clipY - CLIP_GAP / 2) return 'thumbs'
+    if (!this.lane || y < this.clipY - CLIP_GAP / 2) return 'thumbs'
     return 'clips'
   }
 
@@ -244,6 +323,20 @@ export class Timeline {
     const s = this.src.selection
     if (!s) return null
     return { a: this.xOf(s.first), b: this.xOf(s.last + 1) }
+  }
+
+  /** The × that clears the selection: top-right of its visible part, when there's room for it. */
+  private closeBtn() {
+    const e = this.selEdges()
+    if (!e) return null
+    const a = Math.max(0, e.a)
+    const b = Math.min(this.w, e.b)
+    if (b - a < 44) return null
+    return { x: b - 17, y: THUMB_Y + 12, r: 9 }
+  }
+  private overClose(x: number, y: number) {
+    const c = this.closeBtn()
+    return !!c && Math.hypot(x - c.x, y - c.y) <= c.r + 3
   }
 
   private clipAt(x: number): Clip | null {
@@ -292,8 +385,11 @@ export class Timeline {
       this.drag = null
       this.stopAuto()
     } else {
-      this.zoomBy(d / this.pinch.d, mid)
-      this.viewStart -= (mid - this.pinch.mid) / this.pps
+      // Fingers map straight onto the view: no easing, or it would lag behind them.
+      this.stopAnim()
+      const t = this.viewStart + this.pinch.mid / this.pps
+      this.pps = Math.max(this.minPps, Math.min(this.maxPps, (this.pps * d) / this.pinch.d))
+      this.viewStart = t - mid / this.pps
       this.clampView()
       this.changed()
     }
@@ -308,6 +404,7 @@ export class Timeline {
     this.canvas.setPointerCapture(e.pointerId)
     this.dragX = x
     this.hoverX = null
+    this.stopAnim()
     const zone = this.zone(y)
     if (zone === 'ov') {
       const a = (this.viewStart / this.length) * this.w
@@ -324,6 +421,10 @@ export class Timeline {
       this.drag = { kind: 'scrub' }
       this.on.seek(this.frameAtX(x))
       this.startAuto()
+      return
+    }
+    if (this.overClose(x, y)) {
+      this.drag = { kind: 'close' }
       return
     }
     const sel = this.src.selection
@@ -354,7 +455,9 @@ export class Timeline {
         return
       }
     }
-    this.drag = { kind: 'pending', x, b0: this.snap(this.boundaryAtX(x), x, e.altKey) }
+    const f = this.frameAtX(x)
+    const inside = !!sel && f >= sel.first && f <= sel.last
+    this.drag = { kind: 'pending', x, b0: this.snap(this.boundaryAtX(x), x, e.altKey), inside }
   }
 
   private move(e: PointerEvent) {
@@ -363,7 +466,8 @@ export class Timeline {
     this.dragX = x
     const d = this.drag
     if (!d) {
-      this.hoverX = y >= RULER_Y - 2 ? x : null
+      this.hoverClose = this.overClose(x, y)
+      this.hoverX = y >= RULER_Y - 2 && !this.hoverClose ? x : null
       this.updateCursor(x, y)
       this.invalidate()
       return
@@ -422,9 +526,14 @@ export class Timeline {
     this.stopAuto()
     if (this.canvas.hasPointerCapture(e.pointerId)) this.canvas.releasePointerCapture(e.pointerId)
     if (!d) return
-    const { x } = this.pos(e)
-    if (d.kind === 'pending') this.on.seek(this.frameAtX(x))
-    else if (d.kind === 'range') {
+    const { x, y } = this.pos(e)
+    if (d.kind === 'close') {
+      if (this.overClose(x, y)) this.on.select(null, null, true)
+    } else if (d.kind === 'pending') {
+      // A plain click outside the selection lets go of it, like clicking off a text selection.
+      if (!d.inside && this.src.selection) this.on.select(null, null, true)
+      this.on.seek(this.frameAtX(x))
+    } else if (d.kind === 'range') {
       this.drag = d
       this.applyRange(d.last, true)
       this.drag = null
@@ -445,6 +554,7 @@ export class Timeline {
     let cur = 'default'
     if (zone === 'ov') cur = this.fitted ? 'pointer' : 'grab'
     else if (zone === 'ruler') cur = 'col-resize'
+    else if (this.overClose(x, y)) cur = 'pointer'
     else {
       const edges = this.selEdges()
       if (edges && Math.min(Math.abs(x - edges.a), Math.abs(x - edges.b)) <= EDGE_HIT) cur = 'ew-resize'
@@ -481,23 +591,33 @@ export class Timeline {
     this.autoRaf = 0
   }
 
+  /**
+   * Wheel, vertical swipe and pinch zoom around the playhead; with Shift they zoom around the pointer.
+   * Sideways swipes (or Alt + wheel) pan.
+   */
   private wheel(e: WheelEvent) {
     e.preventDefault()
+    if (!this.src.frames) return
     const { x } = this.pos(e)
     const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? this.w : 1
     const dx = e.deltaX * unit
     const dy = e.deltaY * unit
-    const zoom = (delta: number) => this.zoomBy(Math.exp(-Math.max(-60, Math.min(60, delta)) * 0.01), x)
-    if (e.ctrlKey || e.metaKey) return zoom(dy) // trackpad pinch arrives as ctrl+wheel
-    if (Math.abs(dx) > Math.abs(dy) || e.shiftKey) {
-      this.viewStart += (Math.abs(dx) > Math.abs(dy) ? dx : dy) / this.pps
+    const pinch = e.ctrlKey || e.metaKey // trackpad pinch arrives as ctrl+wheel
+    if (e.altKey || (!pinch && !e.shiftKey && Math.abs(dx) > Math.abs(dy))) {
+      const s = (Math.abs(dx) > Math.abs(dy) ? dx : dy) / this.pps
+      this.viewStart += s
+      if (this.anim) this.anim.t += s
       this.clampView()
       return this.changed()
     }
-    if (this.wheelMode === 'zoom') return zoom(dy)
-    this.viewStart += dy / this.pps
-    this.clampView()
-    this.changed()
+    // Windows turns Shift + wheel into a sideways delta, so take whichever axis moved.
+    const d = Math.abs(dy) >= Math.abs(dx) ? dy : dx
+    if (!d) return
+    // A mouse wheel moves in big notches: give each one a fixed step and ease into it. Trackpads send a stream of
+    // small deltas: follow them closely.
+    const notch = !pinch && Math.abs(d) >= 50
+    const factor = notch ? Math.exp(-Math.sign(d) * 0.5) : Math.exp(-Math.max(-50, Math.min(50, d)) * 0.01)
+    this.zoomBy(factor, e.shiftKey ? x : undefined, notch ? 80 : 35)
   }
 
   // ----------------------------------------------------------------- drawing
@@ -517,7 +637,7 @@ export class Timeline {
     this.drawOverview()
     this.drawRuler()
     this.drawThumbs()
-    this.drawClips()
+    if (this.lane) this.drawClips()
     this.drawSelection()
     this.drawPlayhead()
     this.drawHover()
@@ -619,7 +739,7 @@ export class Timeline {
     const { ctx, w } = this
     const s = this.src
     const y = THUMB_Y
-    const th = this.showThumbs ? this.thumbH : 26
+    const th = this.stripH
     ctx.fillStyle = 'rgba(0,0,0,.35)'
     ctx.fillRect(0, y, w, th)
     const pxf = this.pxPerFrame
@@ -630,12 +750,9 @@ export class Timeline {
       // Frames per slot: a power of two, so zooming re-uses cached thumbnails. Slots end up 0.7–1.4× a thumbnail
       // wide; each shows its own frame once (side-cropped or centred), never a repeated image.
       const per = Math.max(1, 2 ** Math.round(Math.log2(Math.max(1e-9, tw / pxf))))
-      const fA = this.frameAtX(0)
-      const fB = this.frameAtX(w)
-      const k0 = Math.floor(fA / per)
-      const k1 = Math.floor(fB / per)
+      const k0 = Math.floor(this.frameAtX(0) / per)
+      const k1 = Math.floor(this.frameAtX(w) / per)
       const exact = !s.keyInterval || per / s.fps < s.keyInterval * 0.9
-      const want: number[] = []
       ctx.save()
       ctx.beginPath()
       ctx.rect(0, y, w, th)
@@ -645,7 +762,9 @@ export class Timeline {
         if (f >= s.frames) break
         const x0 = this.xOf(f)
         const x1 = this.xOf(Math.min(s.frames, f + per))
-        const img = thumbs.get(f)
+        // Until its own frame is decoded, a slot borrows the nearest coarser one, so zooming never flashes empty.
+        let img = thumbs.get(f)
+        for (let st = per * 2; !img && st <= per * 4096; st *= 2) img = thumbs.get(Math.floor(f / st) * st)
         if (img) {
           const sw = x1 - x0
           if (sw <= tw) {
@@ -665,22 +784,7 @@ export class Timeline {
         }
       }
       ctx.restore()
-      // Visible slots first (centre outwards), then a screen either side to make panning seamless.
-      const mid = (k0 + k1) / 2
-      const vis: number[] = []
-      for (let k = k0; k <= k1; k++) if (k * per < s.frames) vis.push(k)
-      vis.sort((a, b) => Math.abs(a - mid) - Math.abs(b - mid))
-      want.push(...vis.map((k) => k * per))
-      const span = k1 - k0 + 1
-      for (let i = 1; i <= span; i++) {
-        if ((k1 + i) * per < s.frames) want.push((k1 + i) * per)
-        if (k0 - i >= 0) want.push((k0 - i) * per)
-      }
-      const sig = `${per}:${k0}:${k1}:${exact}`
-      if (sig !== this.thumbSig) {
-        this.thumbSig = sig
-        thumbs.request(want, exact)
-      }
+      this.requestThumbs(thumbs, per, k0, k1, exact)
     }
 
     // Frame cells when zoomed right in
@@ -688,6 +792,25 @@ export class Timeline {
       ctx.fillStyle = 'rgba(255,255,255,.07)'
       for (let f = this.frameAtX(0); f <= this.frameAtX(w) + 1; f++) ctx.fillRect(Math.round(this.xOf(f)), y, 1, th)
     }
+  }
+
+  /**
+   * Asks for the visible slots plus a screen either side, but only when the view has outgrown the last request,
+   * and never mid-zoom: each new request restarts the decoder, so it waits for the zoom to settle.
+   */
+  private requestThumbs(thumbs: Thumbnails, per: number, k0: number, k1: number, exact: boolean) {
+    const r = this.req
+    if (per === r.per && exact === r.exact && k0 >= r.k0 && k1 <= r.k1) return
+    if (this.anim) return
+    const frames = this.src.frames
+    const span = k1 - k0 + 1
+    const slots = (a: number, b: number) => {
+      const out: number[] = []
+      for (let k = Math.max(0, a); k <= b && k * per < frames; k++) out.push(k * per)
+      return out
+    }
+    thumbs.request([slots(k0, k1), slots(k1 + 1, k1 + span), slots(k0 - span, k0 - 1)], exact)
+    this.req = { per, exact, k0: k0 - span, k1: k1 + span }
   }
 
   private drawClips() {
@@ -736,7 +859,7 @@ export class Timeline {
     const b = this.xOf(s.last + 1)
     if (b < -20 || a > w + 20) return
     const top = RULER_Y
-    const bottom = this.clipY + this.clipH
+    const bottom = this.bottom
     ctx.fillStyle = 'rgba(94,231,255,.13)'
     ctx.fillRect(a, top, b - a, bottom - top)
     ctx.fillStyle = 'rgba(94,231,255,.35)'
@@ -745,13 +868,34 @@ export class Timeline {
     ctx.fillRect(Math.round(a) - 1, top, 2, bottom - top)
     ctx.fillRect(Math.round(b) - 1, top, 2, bottom - top)
     // Grips
-    const gy = THUMB_Y + (this.showThumbs ? this.thumbH : 26) / 2 - 11
+    const gy = THUMB_Y + this.stripH / 2 - 11
     for (const x of [a, b]) {
       this.rr(x - 4, gy, 8, 22, 4)
       ctx.fillStyle = '#fff'
       ctx.fill()
       ctx.fillStyle = 'rgba(10,11,16,.5)'
       ctx.fillRect(x - 1, gy + 6, 2, 10)
+    }
+    const c = this.closeBtn()
+    if (c) {
+      ctx.beginPath()
+      ctx.arc(c.x, c.y, c.r, 0, Math.PI * 2)
+      ctx.fillStyle = this.hoverClose ? '#fff' : 'rgba(10,11,16,.78)'
+      ctx.fill()
+      ctx.strokeStyle = this.hoverClose ? '#fff' : 'rgba(94,231,255,.7)'
+      ctx.lineWidth = 1
+      ctx.stroke()
+      const d = 3.5
+      ctx.beginPath()
+      ctx.moveTo(c.x - d, c.y - d)
+      ctx.lineTo(c.x + d, c.y + d)
+      ctx.moveTo(c.x + d, c.y - d)
+      ctx.lineTo(c.x - d, c.y + d)
+      ctx.strokeStyle = this.hoverClose ? '#0a0b10' : '#fff'
+      ctx.lineWidth = 1.75
+      ctx.lineCap = 'round'
+      ctx.stroke()
+      ctx.lineCap = 'butt'
     }
   }
 
@@ -760,7 +904,7 @@ export class Timeline {
     const s = this.src
     const x = this.xOf(s.frame)
     const pxf = this.pxPerFrame
-    const bottom = this.clipY + this.clipH
+    const bottom = this.bottom
     if (x < -pxf || x > this.w + 1) return
     if (pxf >= 4) {
       ctx.fillStyle = 'rgba(255,255,255,.16)'
@@ -788,7 +932,7 @@ export class Timeline {
     const x = this.hoverX
     const f = this.frameAtX(x)
     const fx = this.xOf(f)
-    const bottom = this.clipY + this.clipH
+    const bottom = this.bottom
     ctx.fillStyle = 'rgba(255,255,255,.35)'
     ctx.fillRect(Math.round(this.pxPerFrame >= 4 ? fx : x), RULER_Y, 1, bottom - RULER_Y)
     const text = this.src.label(f, true)

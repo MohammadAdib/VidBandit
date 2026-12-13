@@ -1,35 +1,21 @@
-import type { ClipMode, ClipQuality, Container } from './media'
+import type { ClipMode, ClipQuality } from './media'
 import type { TimeFormat } from './time'
 import type { Clip } from './timeline'
 
 export interface Settings {
+  /** Mutes the player, and clips then export without audio. */
   muted: boolean
   volume: number
   rate: number
   /** Frames per second while an arrow key is held. */
   scrubFps: number
-  /** ms before a held arrow starts repeating. */
-  holdDelay: number
-  /** Seconds for Shift + ←/→. */
-  jump: number
-  /** Seconds for Ctrl/⌘ + ←/→. */
-  bigJump: number
-  wheel: 'zoom' | 'scroll'
   timeFormat: TimeFormat
   thumbnails: boolean
-  thumbSize: 'sm' | 'md' | 'lg'
-  follow: boolean
-  snapping: boolean
-  loop: boolean
-  resume: boolean
-  clipAudio: 'follow' | 'mute' | 'keep'
   clipMode: ClipMode
-  container: Container
   quality: ClipQuality
   frameFormat: 'png' | 'jpeg' | 'webp'
   frameQuality: number
   saveTo: 'downloads' | 'folder'
-  previewEdges: boolean
 }
 
 export const DEFAULTS: Settings = {
@@ -37,35 +23,25 @@ export const DEFAULTS: Settings = {
   volume: 1,
   rate: 1,
   scrubFps: 10,
-  holdDelay: 250,
-  jump: 1,
-  bigJump: 10,
-  wheel: 'zoom',
   timeFormat: 'timecode',
   thumbnails: true,
-  thumbSize: 'md',
-  follow: true,
-  snapping: true,
-  loop: true,
-  resume: true,
-  clipAudio: 'follow',
   clipMode: 'copy',
-  container: 'auto',
   quality: 'high',
   frameFormat: 'png',
   frameQuality: 0.92,
   saveTo: 'downloads',
-  previewEdges: true,
 }
 
 const STORE = 'vidbandit.settings.v1'
 
 export function loadSettings(): Settings {
+  const s = { ...DEFAULTS }
   try {
-    return { ...DEFAULTS, ...JSON.parse(localStorage.getItem(STORE) || '{}') }
-  } catch {
-    return { ...DEFAULTS }
-  }
+    const saved = JSON.parse(localStorage.getItem(STORE) || '{}')
+    // Settings that no longer exist are dropped rather than carried along.
+    for (const k of Object.keys(DEFAULTS) as (keyof Settings)[]) if (k in saved) (s as Record<string, unknown>)[k] = saved[k]
+  } catch { /* ignore */ }
+  return s
 }
 
 let saveTimer = 0
