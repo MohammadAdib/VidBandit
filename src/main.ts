@@ -1,6 +1,6 @@
 import './style.css'
 import { registerSW } from 'virtual:pwa-register'
-import { ClipExport, ConversionCanceledError, Media, Thumbnails } from './media'
+import { ClipExport, ConversionCanceledError, Media, Thumbnails, exportFormat } from './media'
 import type { ClipTarget } from './media'
 import { Player } from './player'
 import { Timeline } from './timeline'
@@ -8,7 +8,6 @@ import type { Clip, ContextInfo, Handle, Range } from './timeline'
 import { DEFAULTS, deleteImage, loadFileState, loadFolder, loadImage, loadSettings, saveFileState, saveFolder, saveImage, saveSettings } from './store'
 import type { Settings } from './store'
 import { clock, fmtBytes, formatFrame, formatLength, stamp, timecode } from './time'
-import { createDemoVideo } from './demo'
 import { FxFrames, activeAt, renderStill, touching } from './effects'
 import type { Effect, Images } from './effects'
 import { FxLayer } from './fxlayer'
@@ -342,13 +341,13 @@ const settingsPop = h(
     'div',
     { class: 'pop-body' },
     group(
-      'Save to',
+      'Save frames to',
       folderRow,
       h(
         'p',
         { class: 'note' },
         canPickFolder
-          ? 'Pick a folder once and every clip and frame lands there instantly, with no download prompts.'
+          ? 'Frames land here instantly, with no prompts. Exports ask where to save each time, starting here.'
           : 'This browser saves to Downloads. Chrome and Edge can also write straight into a folder.',
       ),
     ),
@@ -689,7 +688,7 @@ function renderClips() {
           { class: 'acts' },
           btn('export', 'Export clip', (e) => {
             e.stopPropagation()
-            enqueueClip(c, c.name)
+            exportClip(c)
           }),
           btn('trash', 'Delete clip', (e) => {
             e.stopPropagation()
@@ -854,7 +853,7 @@ function clipMenu(c: Clip, x: number, y: number, rename?: () => void) {
     { label: 'Zoom to it', icon: 'fitW', run: () => selectClip(c, true) },
     rename ? { label: 'Rename', icon: 'pen', run: rename } : null,
     '-',
-    { label: 'Export', icon: 'export', run: () => enqueueClip(c, c.name) },
+    { label: 'Export', icon: 'export', run: () => exportClip(c) },
     clips.length > 1 ? { label: `Export all ${clips.length} clips`, icon: 'export', hint: 'Shift+E', run: () => exportAll() } : null,
     '-',
     { label: 'Delete clip', icon: 'trash', hint: 'Del', danger: true, run: () => removeClip(c) },
@@ -867,7 +866,6 @@ const loadingMsg = h('div', { class: 'msg' })
 const loadingFile = h('div', { class: 'file' })
 const loading = h('div', { class: 'loading' }, h('div', { class: 'box glass' }, h('div', { class: 'spinner' }), loadingFile, loadingMsg))
 const toasts = h('div', { class: 'toasts' })
-const jobsEl = h('div', { class: 'jobs' })
 
 const KEYS: [string, string][] = [
   ['Space / K', 'Play / pause'], ['← →', 'Step 1 frame (hold to scrub)'], ['Shift + ← →', 'Jump 1 s'], ['Ctrl + ← →', 'Jump 10 s'],
@@ -886,7 +884,7 @@ const help = h(
 )
 
 const app = $('#app')
-app.append(playerEl, topbar, settingsPop, stats, panel, timeline, jobsEl, drop, loading, toasts, help, ctxMenu, fileInput, imageInput)
+app.append(playerEl, topbar, settingsPop, stats, panel, timeline, drop, loading, toasts, help, ctxMenu, fileInput, imageInput)
 
 function toast(msg: string, kind: 'ok' | 'err' | '' = '', ms = 3500) {
   const t = h('div', { class: `toast glass ${kind}` }, msg)
@@ -1306,7 +1304,7 @@ async function pickFolder() {
     outDir = await pick.call(window, { id: 'vidbandit-out', mode: 'readwrite', startIn: 'videos' })
     await saveFolder(outDir)
     set({ saveTo: 'folder' })
-    toast(`Clips and frames now save to “${outDir.name}”`, 'ok')
+    toast(`Frames now save to “${outDir.name}”, and exports start there`, 'ok')
   } catch (e) {
     if ((e as Error).name !== 'AbortError') toast(`Couldn't use that folder: ${(e as Error).message}`, 'err', 6000)
   }
@@ -1385,86 +1383,231 @@ async function saveStill(copy = false) {
   }
 }
 
-// ------------------------------------------------------------------- export queue
+// ------------------------------------------------------------------- export
+/** Where an export lands: the file picked in a Save dialog, a picked folder (several clips), or Downloads. */
+type Dest = { kind: 'file'; handle: FileSystemFileHandle } | { kind: 'dir'; handle: FileSystemDirectoryHandle } | { kind: 'download' }
+
 interface Job {
   range: Range
   name: string
+  ext: string
+  mime: string
   audio: boolean
   fx: Effect[]
-  el: HTMLElement
-  bar: HTMLElement
-  pct: HTMLElement
   exp: ClipExport | null
   canceled: boolean
-  dir: Promise<FileSystemDirectoryHandle | null>
 }
-const queue: Job[] = []
-let running = false
+
+/** One press of Export (or Export all): the dialog follows it from the first file to the last. */
+interface Batch {
+  jobs: Job[]
+  dest: Dest
+  done: { name: string; bytes: number }[]
+  failed: { name: string; why: string }[]
+  /** Progress of the file being written, 0..1. */
+  p: number
+  t0: number
+  t1: number
+  canceled: boolean
+}
+let batch: Batch | null = null
+const exporting = () => !!batch && !batch.canceled && batch.done.length + batch.failed.length < batch.jobs.length
+
+type Pickers = {
+  showSaveFilePicker?: (o: object) => Promise<FileSystemFileHandle>
+  showDirectoryPicker?: (o: object) => Promise<FileSystemDirectoryHandle>
+}
+const pickers = window as unknown as Pickers
+/** The last place something was exported to, so the next Save dialog opens there. */
+let lastSaved: FileSystemHandle | null = null
 
 function exportTrim() {
-  if (!file) return
   const c = linkedClip()
-  enqueueClip(trim(), c?.name, undefined, !isTrimmed())
+  void startExport([{ range: trim(), label: c?.name, whole: !isTrimmed() }])
+}
+function exportClip(c: Clip) {
+  void startExport([{ range: c, label: c.name }])
 }
 function exportAll() {
   if (!clips.length) return toast('No clips yet. Trim the video and press C to keep one.', '', 3000)
-  const dir = writableFolder()
-  for (const c of clips) enqueueClip(c, c.name, dir)
+  void startExport(clips.map((c) => ({ range: c, label: c.name })))
 }
 
-function enqueueClip(r: Range, label?: string, dir?: Promise<FileSystemDirectoryHandle | null>, whole = false) {
-  if (!file || !media) return toast('This format can be played but not cut', 'err')
-  const audio = clipHasAudio()
-  // A snapshot, so editing effects while this waits in the queue doesn't change it.
+function makeJob(m: Media, r: Range, audio: boolean, label?: string, whole = false): Job {
+  // A snapshot, so later edits to the effects don't change what this export renders.
   const used = touching(effects, r).map((e) => ({ ...e }))
   const stem = label ? `${safe(baseName())}_${safe(label)}` : whole ? safe(baseName()) : `${safe(baseName())}_${stamp(r.first, player.fps)}-${stamp(r.last, player.fps)}`
-  const name = `${stem}${!audio && media.audio ? '_muted' : ''}${whole && audio && !used.length ? '_copy' : ''}`
-  const bar = h('i', { style: { width: '0%' } })
-  const pct = h('em', {}, 'queued')
-  const job: Job = { range: { ...r }, name, audio, fx: used, el: null!, bar, pct, exp: null, canceled: false, dir: dir ?? writableFolder() }
-  job.el = h(
-    'div',
-    { class: 'job glass queued' },
-    h('div', { class: 'top' }, h('span', { title: name }, name), pct, btn('close', 'Cancel', () => cancelJob(job))),
-    h('div', { class: 'bar' }, bar),
-  )
-  jobsEl.append(job.el)
-  queue.push(job)
-  void runQueue()
+  const name = `${stem}${!audio && m.audio ? '_muted' : ''}${whole && audio && !used.length ? '_copy' : ''}`
+  const { ext, mime } = exportFormat(m, used.length > 0)
+  return { range: { ...r }, name, ext, mime, audio, fx: used, exp: null, canceled: false }
 }
 
-function cancelJob(job: Job) {
-  job.canceled = true
-  job.exp?.cancel()
-  job.el.remove()
-  const i = queue.indexOf(job)
-  if (i >= 0) queue.splice(i, 1)
-}
-
-async function runQueue() {
-  if (running) return
-  running = true
+/**
+ * Asks where to save, then runs the export behind a dialog that blocks the app until it's done or canceled.
+ * Must be called straight from a click or key press: the browser only opens its pickers during a user gesture.
+ */
+async function startExport(items: { range: Range; label?: string; whole?: boolean }[]) {
+  if (!file || !media) return toast('This format can be played but not cut', 'err')
+  if (exporting() || !items.length) return
+  const m = media
+  const audio = clipHasAudio()
+  const jobs = items.map((it) => makeJob(m, it.range, audio, it.label, it.whole))
+  hideMenu()
+  let dest: Dest = { kind: 'download' }
+  const startIn = lastSaved ?? (s.saveTo === 'folder' && outDir ? outDir : 'videos')
   try {
-    while (queue.length) {
-      const job = queue[0]
-      await runJob(job)
-      queue.shift()
+    if (jobs.length === 1 && pickers.showSaveFilePicker) {
+      const j = jobs[0]
+      const handle = await pickers.showSaveFilePicker({
+        id: 'vidbandit-export',
+        startIn,
+        suggestedName: `${j.name}${j.ext}`,
+        types: [{ description: 'Video', accept: { [j.mime]: [j.ext] } }],
+      })
+      dest = { kind: 'file', handle }
+    } else if (jobs.length > 1 && pickers.showDirectoryPicker) {
+      const handle = await pickers.showDirectoryPicker({ id: 'vidbandit-export', mode: 'readwrite', startIn })
+      dest = { kind: 'dir', handle }
     }
-  } finally {
-    running = false
+  } catch (e) {
+    // Closing the picker just means "not now".
+    if ((e as Error).name !== 'AbortError') toast(`Couldn't save there: ${(e as Error).message}`, 'err', 6000)
+    return
+  }
+  if (dest.kind !== 'download') lastSaved = dest.handle
+  if (media !== m) return
+  openExport({ jobs, dest, done: [], failed: [], p: 0, t0: performance.now(), t1: 0, canceled: false })
+}
+
+// The dialog
+const xIcon = h('div', { class: 'x-icon' })
+const xTitle = h('h3', { id: 'x-title' })
+const xClose = btn('close', 'Cancel export (Esc)', () => dismissExport())
+const xName = h('div', { class: 'x-name' })
+const xSub = h('div', { class: 'x-sub' })
+const xFill = h('i')
+const xPct = h('span', {})
+const xEta = h('span', {})
+const xProgress = h('div', { class: 'x-progress' }, h('div', { class: 'bar' }, xFill), h('div', { class: 'x-nums' }, xPct, xEta))
+const xList = h('div', { class: 'x-list' })
+const xBtn = h('button', { class: 'btn lg', onclick: () => dismissExport() })
+const exportDlg = h(
+  'div',
+  {
+    class: 'xmodal',
+    role: 'dialog',
+    'aria-modal': 'true',
+    'aria-labelledby': 'x-title',
+    // Clicking outside closes a finished export; while it runs only Cancel (or Esc) stops it.
+    onclick: (e: MouseEvent) => e.target === exportDlg && !exporting() && dismissExport(),
+  },
+  h('div', { class: 'xbox glass' }, h('div', { class: 'x-head' }, xIcon, xTitle, xClose), xName, xSub, xProgress, xList, h('div', { class: 'x-btns' }, xBtn)),
+)
+app.append(exportDlg)
+const dialogUp = () => exportDlg.classList.contains('show')
+
+function setInert(on: boolean) {
+  for (const el of app.children) if (el !== exportDlg) (el as HTMLElement).inert = on
+}
+
+function openExport(b: Batch) {
+  batch = b
+  player.stopHold()
+  if (player.playing) player.pause()
+  help.classList.remove('show')
+  speedMenu.classList.remove('open')
+  toggleSettings(false)
+  fx.select(null)
+  setInert(true)
+  exportDlg.classList.add('show')
+  renderExport()
+  void runBatch(b)
+}
+
+/** Esc, ×, Cancel or Done: stops an export that's still running, or closes the finished one. */
+function dismissExport() {
+  const b = batch
+  if (!b) return
+  if (exporting()) {
+    b.canceled = true
+    for (const j of b.jobs) {
+      j.canceled = true
+      j.exp?.cancel()
+    }
+    toast(b.done.length ? `Export canceled. ${b.done.length} of ${b.jobs.length} saved.` : 'Export canceled', '', 2600)
+  }
+  batch = null
+  exportDlg.classList.remove('show', 'done', 'failed')
+  setInert(false)
+}
+
+const fmtSecs = (s: number) => (s < 60 ? `${Math.max(1, Math.round(s))} s` : `${Math.floor(s / 60)} min ${String(Math.round(s % 60)).padStart(2, '0')} s`)
+const fmtTook = (ms: number) => (ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(1)} s`)
+const where = (d: Dest) => (d.kind === 'download' ? 'your Downloads' : d.kind === 'dir' ? `“${d.handle.name}”` : '')
+
+function renderExport() {
+  const b = batch
+  if (!b) return
+  const n = b.jobs.length
+  const finished = b.done.length + b.failed.length
+  if (finished < n) {
+    const j = b.jobs[finished]
+    exportDlg.classList.remove('done', 'failed')
+    xIcon.className = 'x-icon spinner sm'
+    xIcon.innerHTML = ''
+    xTitle.textContent = n > 1 ? `Exporting ${finished + 1} of ${n}` : 'Exporting'
+    xName.textContent = b.dest.kind === 'file' ? b.dest.handle.name : `${j.name}${j.ext}`
+    xSub.textContent = j.fx.length
+      ? `Burning in ${j.fx.length === 1 ? 'the effect' : `${j.fx.length} effects`} at the original resolution`
+      : 'Copying the original video, frame for frame'
+    const f = Math.min(1, (finished + b.p) / n)
+    xFill.style.width = `${(f * 100).toFixed(1)}%`
+    xPct.textContent = `${Math.floor(f * 100)}%`
+    const secs = (performance.now() - b.t0) / 1000
+    xEta.textContent = f > 0.02 && secs > 1.5 ? `about ${fmtSecs((secs * (1 - f)) / f)} left` : ''
+    xClose.title = 'Cancel export (Esc)'
+    xClose.setAttribute('aria-label', xClose.title)
+    xBtn.className = 'btn lg'
+    xBtn.textContent = 'Cancel'
+    xList.replaceChildren()
+    return
+  }
+  // Finished: what was saved, and anything that wasn't.
+  if (!b.t1) b.t1 = performance.now()
+  const ok = b.done.length
+  exportDlg.classList.add('done')
+  exportDlg.classList.toggle('failed', b.failed.length > 0)
+  xIcon.className = 'x-icon'
+  xIcon.innerHTML = icon(ok ? 'check' : 'close')
+  xTitle.textContent = !b.failed.length ? (n > 1 ? `Exported ${n} clips` : 'Export complete') : ok ? `Exported ${ok} of ${n}` : 'Export failed'
+  xName.textContent = ''
+  const place = where(b.dest)
+  xSub.textContent = ok ? `${place ? `Saved to ${place} · ` : ''}took ${fmtTook(b.t1 - b.t0)}` : ''
+  xList.replaceChildren(
+    ...b.done.map((d) => h('div', { class: 'x-row' }, h('span', { class: 'n', title: d.name }, d.name), h('span', { class: 'b' }, fmtBytes(d.bytes)))),
+    ...b.failed.map((d) => h('div', { class: 'x-row bad' }, h('span', { class: 'n', title: d.name }, d.name), h('span', { class: 'why' }, d.why))),
+  )
+  xClose.title = 'Close (Esc)'
+  xClose.setAttribute('aria-label', xClose.title)
+  xBtn.className = 'btn lg primary'
+  xBtn.textContent = 'Done'
+}
+
+async function runBatch(b: Batch) {
+  for (const job of b.jobs) {
+    if (b.canceled) return
+    await runJob(b, job)
+    if (batch === b) renderExport()
   }
 }
 
-async function runJob(job: Job) {
-  if (!media || job.canceled) return
+async function runJob(b: Batch, job: Job) {
   const m = media
-  job.el.classList.remove('queued')
-  job.pct.textContent = '0%'
-  const t0 = performance.now()
+  if (!m || job.canceled) return
+  b.p = 0
+  let written = null as FileSystemFileHandle | null
   let savedName = ''
-  let dir: FileSystemDirectoryHandle | null = null
   try {
-    dir = await job.dir
     const { start, end } = await m.exactRange(job.range.first, job.range.last)
     const exp = new ClipExport(m, {
       start,
@@ -1472,41 +1615,59 @@ async function runJob(job: Job) {
       audio: job.audio,
       process: job.fx.length ? new FxFrames(job.fx, images, job.range.first, m.info.fps).process : undefined,
       onProgress: (p) => {
-        job.bar.style.width = `${Math.round(p * 100)}%`
-        job.pct.textContent = `${Math.round(p * 100)}%`
+        b.p = p
+        if (batch === b) renderExport()
       },
     })
     job.exp = exp
+    if (job.canceled) throw new ConversionCanceledError()
     const target: ClipTarget = {
       open: async (ext) => {
-        if (!dir) return null
-        savedName = await uniqueName(dir, `${job.name}${ext}`)
-        return (await dir.getFileHandle(savedName, { create: true })).createWritable()
+        if (b.dest.kind === 'file') written = b.dest.handle
+        else if (b.dest.kind === 'dir') {
+          savedName = await uniqueName(b.dest.handle, `${job.name}${ext}`)
+          written = await b.dest.handle.getFileHandle(savedName, { create: true })
+        } else return null
+        savedName = written.name
+        return written.createWritable()
       },
     }
     const res = await exp.run(target)
-    if (job.canceled) return
+    if (job.canceled) throw new ConversionCanceledError()
     if (res.blob) {
       savedName = `${job.name}${res.ext}`
       download(res.blob, savedName)
     }
-    const ms = performance.now() - t0
-    toast(`Saved ${savedName} · ${fmtBytes(res.bytes)} · ${ms < 1000 ? `${ms.toFixed(0)} ms` : `${(ms / 1000).toFixed(1)} s`}`, 'ok', 3200)
+    b.done.push({ name: savedName, bytes: res.bytes })
   } catch (e) {
-    // Don't leave a half-written file behind in the export folder.
-    if (dir && savedName) await dir.removeEntry(savedName).catch(() => {})
+    // Don't leave an empty or half-written file where the user asked for a clip.
+    if (written) await removeFile(b.dest, written)
     if (e instanceof ConversionCanceledError || job.canceled) return
     console.error(e)
-    toast(`Export failed: ${(e as Error).message}`, 'err', 7000)
+    b.failed.push({ name: savedName || `${job.name}${job.ext}`, why: (e as Error).message || 'Something went wrong' })
   } finally {
-    job.el.remove()
+    b.p = 0
   }
 }
+
+async function removeFile(dest: Dest, f: FileSystemFileHandle) {
+  try {
+    if (dest.kind === 'dir') await dest.handle.removeEntry(f.name)
+    else await (f as unknown as { remove?: () => Promise<void> }).remove?.()
+  } catch { /* already gone, or the browser won't let us */ }
+}
+
+// Leaving mid-export would lose it.
+window.addEventListener('beforeunload', (e) => {
+  if (!exporting()) return
+  e.preventDefault()
+  e.returnValue = ''
+})
 
 // ------------------------------------------------------------------- drag & drop, paste
 let dragDepth = 0
 window.addEventListener('dragenter', (e) => {
-  if (!e.dataTransfer?.types.includes('Files')) return
+  if (!e.dataTransfer?.types.includes('Files') || dialogUp()) return
   e.preventDefault()
   dragDepth++
   drop.classList.add('show')
@@ -1522,6 +1683,7 @@ window.addEventListener('drop', (e) => {
   e.preventDefault()
   dragDepth = 0
   drop.classList.remove('show')
+  if (dialogUp()) return
   const files = [...(e.dataTransfer?.files ?? [])]
   const vid = files.find((x) => x.type.startsWith('video/') || VIDEO_EXT.test(x.name))
   if (vid) return void openFile(vid)
@@ -1536,7 +1698,7 @@ window.addEventListener('drop', (e) => {
 })
 window.addEventListener('paste', (e) => {
   const f = [...(e.clipboardData?.files ?? [])][0]
-  if (f) openFile(f)
+  if (f && !dialogUp()) openFile(f)
 })
 
 // Buttons never keep focus, so Space and Enter always reach the player instead of re-clicking the last button.
@@ -1549,6 +1711,14 @@ let holdKey: string | null = null
 const STEP_KEYS: Record<string, 1 | -1> = { arrowleft: -1, arrowright: 1, ',': -1, '.': 1 }
 
 window.addEventListener('keydown', (e) => {
+  // The export dialog takes every key: Esc cancels or closes it, Enter closes it once done, nothing reaches the app.
+  if (dialogUp()) {
+    const inDialog = exportDlg.contains(e.target as Node)
+    if (e.key === 'Escape') dismissExport()
+    else if (e.key === 'Enter' && !inDialog && !exporting()) dismissExport()
+    else if (!inDialog && e.key !== 'Tab' && !e.ctrlKey && !e.metaKey) e.preventDefault()
+    return
+  }
   const tag = (e.target as HTMLElement).tagName
   if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') {
     if ((e.target as HTMLInputElement).type !== 'checkbox' && (e.target as HTMLInputElement).type !== 'range') return
@@ -1723,23 +1893,7 @@ window.addEventListener('blur', () => {
 })
 
 // ------------------------------------------------------------------- hero buttons
-document.querySelectorAll<HTMLElement>('[data-action]').forEach((el) =>
-  el.addEventListener('click', async () => {
-    if (el.dataset.action === 'open') fileInput.click()
-    if (el.dataset.action === 'demo') {
-      loadingFile.textContent = 'Demo video'
-      loadingMsg.textContent = 'Rendering on your device…'
-      loading.classList.add('show')
-      try {
-        const f = await createDemoVideo((p) => (loadingMsg.textContent = `Rendering on your device… ${Math.round(p * 100)}%`))
-        await openFile(f)
-      } catch (e) {
-        loading.classList.remove('show')
-        toast((e as Error).message, 'err', 6000)
-      }
-    }
-  }),
-)
+document.querySelectorAll<HTMLElement>('[data-action="open"]').forEach((el) => el.addEventListener('click', () => fileInput.click()))
 
 // ------------------------------------------------------------------- PWA install + file handling
 let installPrompt: (Event & { prompt: () => void }) | null = null

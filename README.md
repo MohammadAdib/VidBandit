@@ -14,7 +14,7 @@ A fast, installable (PWA) video player for grabbing frame-accurate clips and sti
 - **Clips**: keep trims as clips, each with a thumbnail. Click one to zoom to it; click its start or end to nudge that edge frame by frame. Right-click to play, export or delete.
 - **Blur, pixelate and images**: drop boxes on the video, drag and resize them, for the whole video or just the trimmed part. The live preview is drawn by the same code that burns them into exports and stills.
 - **Original quality, always**: plain cuts copy the original packets with no re-encode (a 5-second clip from a 2-hour file is written in ~35 ms; an MP4 edit list hides the lead-in to the previous key frame). Clips with effects are re-encoded at full resolution, in the source codec where possible, at a bitrate above the original. Stills are full-resolution PNG.
-- **Save to a folder**: pick it once and every export lands there with no prompts (Chrome, Edge).
+- **Choose where it goes**: Export asks where to save (a folder for Export all), then shows progress in a dialog that holds the app until it finishes or you cancel. Saved frames can go straight into a folder you pick once, with no prompts (Chrome, Edge; other browsers use Downloads).
 - Works offline. Once installed it registers as an **Open with…** handler for video files.
 
 ## Keys

@@ -468,15 +468,43 @@ body:not(.has-media) .needs-media { display: none !important; }
 .clip .acts svg { width: 15px; height: 15px; }
 .empty { color: var(--dim); font-size: 12px; text-align: center; padding: 18px 8px; line-height: 1.6; }
 
-/* export jobs */
-.jobs { position: absolute; left: 12px; bottom: calc(var(--tl-h) + 24px); z-index: 20; display: flex; flex-direction: column; gap: 6px; width: 290px; pointer-events: none; }
-.job { padding: 9px 10px 10px 12px; pointer-events: auto; animation: pop .16s ease-out; }
-.job .top { display: flex; align-items: center; gap: 8px; margin-bottom: 7px; }
-.job .top span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 600; }
-.job .top em { font: 11px var(--mono); font-style: normal; color: var(--muted); }
-.job .btn { width: 22px; height: 22px; border: 0; background: none; }
-.job .btn svg { width: 13px; height: 13px; }
-.job.queued .bar i { background: rgba(255,255,255,.2); }
+/* export dialog: blurs and blocks the whole app until the export is done or canceled */
+.xmodal {
+  position: fixed; inset: 0; z-index: 100; display: none; place-items: center; padding: 16px;
+  background: rgba(8, 9, 14, .5);
+  backdrop-filter: blur(14px) saturate(1.1); -webkit-backdrop-filter: blur(14px) saturate(1.1);
+}
+.xmodal.show { display: grid; animation: fade .18s ease-out; }
+@keyframes fade { from { opacity: 0; } }
+.xbox { width: min(440px, 100%); padding: 18px 18px 18px 20px; animation: pop .2s ease-out; }
+.x-head { display: flex; align-items: center; gap: 12px; margin-bottom: 14px; }
+.x-head h3 { flex: 1; margin: 0; font-size: 16px; letter-spacing: -.01em; }
+.x-head .btn { width: 30px; height: 30px; border: 0; background: none; color: var(--muted); }
+.x-head .btn:hover { color: var(--text); background: rgba(255,255,255,.08); }
+.x-icon { width: 26px; height: 26px; flex: none; display: grid; place-items: center; border-radius: 50%; }
+.x-icon svg { width: 15px; height: 15px; stroke-width: 2.6; }
+.xmodal.done .x-icon { background: var(--grad); color: #fff; }
+.xmodal.done.failed .x-icon { background: rgba(236,72,153,.18); color: #f472b6; }
+.x-name { font-weight: 650; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.x-name:empty { display: none; }
+.x-sub { color: var(--muted); font-size: 12.5px; margin-top: 3px; }
+.x-sub:empty { display: none; }
+.x-progress { margin-top: 16px; }
+.x-progress .bar { height: 8px; }
+.x-progress .bar i { background: var(--grad); transition: width .2s linear; }
+.x-nums { display: flex; justify-content: space-between; gap: 12px; margin-top: 8px; font: 12px var(--mono); color: var(--muted); }
+.x-nums span:first-child { color: var(--text); }
+.xmodal.done .x-progress { display: none; }
+.x-list { display: flex; flex-direction: column; gap: 4px; margin-top: 12px; max-height: 40vh; overflow: auto; }
+.x-list:empty { display: none; }
+.x-row { display: flex; gap: 12px; align-items: baseline; padding: 8px 11px; border-radius: 10px; border: 1px solid var(--line); background: rgba(255,255,255,.03); font-size: 12.5px; }
+.x-row .n { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.x-row .b { font: 11.5px var(--mono); color: var(--muted); white-space: nowrap; }
+.x-row.bad { flex-direction: column; gap: 3px; border-color: rgba(236,72,153,.4); }
+.x-row.bad .n { width: 100%; }
+.x-row .why { color: #f9a8d4; font-size: 12px; }
+.x-btns { display: flex; justify-content: flex-end; margin-top: 18px; }
+.x-btns .btn { min-width: 96px; justify-content: center; }
 
 /* Bars shed their least-used bits as the window narrows. */
 @media (max-width: 1280px) { .transport .w1 { display: none; } }
@@ -502,5 +530,4 @@ body:not(.has-media) .needs-media { display: none !important; }
   .tc { font-size: 17px; }
   .transport .mid { flex: none; padding: 0 4px; }
   .sel { flex: none; }
-  .jobs { left: 8px; right: 8px; width: auto; }
 }

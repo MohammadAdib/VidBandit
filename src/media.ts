@@ -321,6 +321,12 @@ function copyFormat(media: Media): OutputFormat {
   return new MkvOutputFormat()
 }
 
+/** The file an export is written as: copies keep the source codec in `copyFormat`'s container, effect renders are MP4. */
+export function exportFormat(media: Media, effects: boolean): { ext: string; mime: string } {
+  const f = effects ? new Mp4OutputFormat() : copyFormat(media)
+  return { ext: f.fileExtension, mime: f.mimeType }
+}
+
 /**
  * Re-encoding settings that don't cost quality: full resolution, the source's codec where the browser can encode it,
  * and a bitrate well above the original's.
