@@ -62,7 +62,6 @@ type Drag =
   | { kind: 'ovscrub' }
   | { kind: 'scrub' }
   | { kind: 'pan'; x0: number; start0: number }
-  | { kind: 'pending'; x: number; b0: number }
   | { kind: 'range'; fixed: number; last: number }
   | { kind: 'handle'; which: Handle; moved: boolean }
   | { kind: 'none' }
@@ -530,7 +529,10 @@ export class Timeline {
         return
       }
     }
-    this.drag = { kind: 'pending', x, b0: this.snap(this.boundaryAtX(x), x, e.altKey) }
+    // Anywhere else scrubs, like the ruler. Trims only ever come from the handles, so a drag here can't shorten the export.
+    this.drag = { kind: 'scrub' }
+    this.on.seek(this.frameAtX(x))
+    this.startAuto()
   }
 
   private move(e: PointerEvent) {
@@ -564,12 +566,6 @@ export class Timeline {
       if (!this.fitted) this.centerOn(f)
     } else if (d.kind === 'scrub') {
       this.on.seek(this.frameAtX(x))
-    } else if (d.kind === 'pending') {
-      if (Math.abs(x - d.x) > 4) {
-        this.drag = { kind: 'range', fixed: d.b0, last: d.b0 }
-        this.startAuto()
-        this.dragMove(x, altKey)
-      }
     } else if (d.kind === 'range') {
       const b = this.snap(this.boundaryAtX(x), x, altKey)
       d.last = b
@@ -613,8 +609,7 @@ export class Timeline {
     if (this.canvas.hasPointerCapture(e.pointerId)) this.canvas.releasePointerCapture(e.pointerId)
     if (!d) return
     const { x, y } = this.pos(e)
-    if (d.kind === 'pending') this.on.seek(this.frameAtX(x))
-    else if (d.kind === 'range') {
+    if (d.kind === 'range') {
       this.drag = d
       this.applyRange(d.last, true)
       this.drag = null
@@ -651,7 +646,7 @@ export class Timeline {
     else if (zone === 'ruler') cur = 'col-resize'
     else if (this.handleAt(x, y) || (zone === 'clips' && this.clipEdgeAt(x))) cur = 'ew-resize'
     else if (zone === 'clips' && this.clipAt(x)) cur = 'pointer'
-    else cur = 'crosshair'
+    else cur = 'col-resize'
     this.canvas.style.cursor = cur
   }
 

@@ -25,7 +25,7 @@ A fast, installable (PWA) video player for grabbing frame-accurate clips and sti
 | `←` `→` (hold) | Step a frame (scrub) |
 | `[` `]`, then `←` `→` | Pick the start / end handle and move it a frame |
 | `I` `O` | Start / end at the playhead |
-| Drag on the filmstrip | Trim to a new range (`Alt` disables snapping) |
+| Drag on the timeline | Scrub (trims only change from the handles) |
 | `Esc` | Let go, then reset to the whole video |
 | `E` / `Shift+E` | Export / export all clips |
 | `C` | Keep the trim as a clip |

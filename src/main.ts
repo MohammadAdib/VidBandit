@@ -873,7 +873,7 @@ const KEYS: [string, string][] = [
   ['Space / K', 'Play / pause'], ['← →', 'Step 1 frame (hold to scrub)'], ['Shift + ← →', 'Jump 1 s'], ['Ctrl + ← →', 'Jump 10 s'],
   ['J / L', 'Shuttle back / forward'], ['< >', 'Slower / faster'], ['Home / End', 'Start / end'], ['0–9', 'Jump to 0–90 %'],
   ['Drag the handles', 'Trim start / end'], ['[ / ]', 'Pick the start / end handle'], ['← → (handle picked)', 'Move it 1 frame'], ['I / O', 'Start / end at playhead'],
-  ['Drag on filmstrip', 'Trim to a new range'], ['Esc', 'Let go / reset trim'], ['P', 'Play the trimmed part'], ['E', 'Export'],
+  ['Drag on the timeline', 'Scrub'], ['Esc', 'Let go / reset trim'], ['P', 'Play the trimmed part'], ['E', 'Export'],
   ['C', 'Keep as a clip'], ['Shift + E', 'Export all clips'], ['Del', 'Delete picked clip or effect'], ['Right-click', 'More options'],
   ['B', 'Add a blur'], ['S / Shift + S', 'Save / copy frame'], ['M', 'Mute (exports too)'], ['F', 'Fullscreen'],
   ['Scroll / pinch', 'Zoom at playhead'], ['Shift + scroll', 'Zoom at pointer'], ['Middle-drag', 'Pan the timeline'], ['Alt + scroll', 'Pan the timeline'],
@@ -1021,8 +1021,10 @@ async function openFile(f: File) {
 
     const st = loadFileState(f)
     clips = st?.clips ?? []
-    inPt = st?.inPt ?? null
-    outPt = st?.outPt ?? null
+    // Versions before effects saved a drag selection here, not a trim: don't bring that back as one.
+    const fromTrimVersion = !!st && Array.isArray(st.effects)
+    inPt = fromTrimVersion ? (st.inPt ?? null) : null
+    outPt = fromTrimVersion ? (st.outPt ?? null) : null
     linked = null
     fx.select(null)
     tl.setHandle(null)
