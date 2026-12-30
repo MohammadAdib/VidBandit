@@ -16,6 +16,25 @@
     <link rel="stylesheet" href="/src/style.css" />
     <!-- Paints before the stylesheet arrives: the right background, and no full-width icons in the meantime. -->
     <style>html,body{margin:0;background:#0a0b10;color:#e8ebf2}</style>
+    <script>
+      // Desktop app on Windows: the page draws the window's title bar (`own-bar`, see style.css)
+      ;(() => {
+        const wco = navigator.windowControlsOverlay
+        const sync = () => document.documentElement.classList.toggle('own-bar', !!wco?.visible)
+        sync()
+        wco?.addEventListener('geometrychange', sync)
+      })()
+      // Launched with a file (desktop app): show a spinner instead of the home screen from the first paint.
+      // main.ts ends this once the video opens or fails.
+      ;(() => {
+        const q = new URLSearchParams(location.search)
+        if (!q.has('open')) return
+        document.documentElement.classList.add('opening')
+        document.documentElement.dataset.opening = q.get('open')
+        q.delete('open') // so a reload doesn't wait for a file again
+        history.replaceState(null, '', location.pathname + (String(q) ? '?' + q : '') + location.hash)
+      })()
+    </script>
   </head>
   <body>
     <div id="app">
@@ -41,6 +60,7 @@
           <p class="hero-foot">Frame-accurate <b>clips</b> · one-key <b>muted export</b> · full-res <b>stills</b> &nbsp;—&nbsp; works offline &nbsp;—&nbsp; press <kbd>?</kbd> for shortcuts</p>
         </div>
       </section>
+      <div class="loading boot"><div class="box glass"><div class="spinner"></div><div class="file"></div><div class="msg">Opening…</div></div></div>
     </div>
     <script type="module" src="/src/main.ts"></script>
   </body>

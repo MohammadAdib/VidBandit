@@ -1,0 +1,58 @@
+# Desktop builds of the web app (../dist), published to GitHub Releases, which is also the update feed.
+appId: com.mohammadadib.vidbandit
+productName: VidBandit
+copyright: Copyright © 2026 Mohammad Adib
+directories:
+  output: release
+  buildResources: build
+files:
+  - main.cjs
+  - preload.cjs
+  - package.json
+extraResources:
+  - from: ../dist
+    to: web
+
+publish:
+  provider: github
+  owner: MohammadAdib
+  repo: VidBandit
+  releaseType: draft # the workflow publishes it once every platform has uploaded
+
+# Registered as a viewer only: never takes over a file type the user already opens elsewhere.
+fileAssociations:
+  - { ext: [mp4, m4v], name: MP4 video, role: Viewer, icon: file, mimeType: video/mp4 }
+  - { ext: mov, name: QuickTime video, role: Viewer, icon: file, mimeType: video/quicktime }
+  - { ext: webm, name: WebM video, role: Viewer, icon: file, mimeType: video/webm }
+  - { ext: mkv, name: Matroska video, role: Viewer, icon: file, mimeType: video/x-matroska }
+
+win:
+  icon: build/icon.ico
+  target: nsis
+nsis:
+  oneClick: true
+  perMachine: false
+  artifactName: VidBandit-Setup-${version}.${ext}
+  shortcutName: VidBandit
+
+mac:
+  icon: build/icon-mac.png
+  category: public.app-category.video
+  target:
+    - { target: dmg, arch: [arm64, x64] }
+    - { target: zip, arch: [arm64, x64] } # the zip is what updates download
+  # Not signed with an Apple Developer ID yet: ad-hoc sign so Apple Silicon will run it.
+  # To sign and notarize, set identity to your "Developer ID Application" name (or CSC_LINK in CI),
+  # turn hardenedRuntime back on, set MAC_SIGNED = true in main.cjs.
+  identity: "-"
+  hardenedRuntime: false
+dmg:
+  artifactName: VidBandit-${version}-${arch}.${ext}
+
+linux:
+  icon: build/icon.png
+  category: AudioVideo
+  executableName: vidbandit
+  target: AppImage # the format that can update itself
+appImage:
+  artifactName: VidBandit-${version}-${arch}.${ext}

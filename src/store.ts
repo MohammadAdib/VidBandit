@@ -76,9 +76,12 @@ export interface FileState {
   at: number
 }
 
-const fileKey = (f: File) => `vidbandit.file.${f.name}|${f.size}|${f.lastModified}`
+/** Who a video is: its name, size and modified time (a picked File, or one the desktop app opened). */
+export type FileId = Pick<File, 'name' | 'size' | 'lastModified'>
 
-export function loadFileState(f: File): FileState | null {
+const fileKey = (f: FileId) => `vidbandit.file.${f.name}|${f.size}|${f.lastModified}`
+
+export function loadFileState(f: FileId): FileState | null {
   try {
     return JSON.parse(localStorage.getItem(fileKey(f)) || 'null')
   } catch {
@@ -87,7 +90,7 @@ export function loadFileState(f: File): FileState | null {
 }
 
 let fileTimer = 0
-export function saveFileState(f: File, st: Omit<FileState, 'at'>) {
+export function saveFileState(f: FileId, st: Omit<FileState, 'at'>) {
   clearTimeout(fileTimer)
   fileTimer = window.setTimeout(() => {
     try {

@@ -110,6 +110,14 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
   display: flex; align-items: center; gap: 8px; pointer-events: none;
 }
 .topbar > * { pointer-events: auto; }
+/* Desktop app on Windows (electron/main.cjs): the top bar is the window's title bar. It moves the window, and leaves
+   room at its end for the minimize, maximize and close buttons that Windows draws over the page. */
+.own-bar .topbar {
+  top: 0; left: 0; right: 0; height: env(titlebar-area-height, 58px);
+  padding: 0 calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw) + 6px) 0 12px;
+  -webkit-app-region: drag;
+}
+.own-bar .topbar .toolbar, .own-bar .topbar button { -webkit-app-region: no-drag; }
 .brand { display: flex; align-items: center; gap: 10px; height: 46px; padding: 0 14px 0 10px; min-width: 0; }
 .brand .logo { width: 26px; height: 26px; }
 .brand .logo svg { width: 100%; height: 100%; stroke: none; }
@@ -280,6 +288,9 @@ input[type=range]:active::-webkit-slider-thumb { transform: scale(1.2); }
 /* ================================================================ VidBandit */
 #app { --tl-h: 190px; }
 .has-media .hero { display: none; }
+/* Launched with a file (desktop app): a spinner instead of the home screen until it opens (index.html, main.ts). */
+.opening .hero { display: none; }
+.opening .loading.boot { display: grid; }
 body:not(.has-media) .needs-media { display: none !important; }
 .toasts { bottom: calc(var(--tl-h) + 30px); }
 

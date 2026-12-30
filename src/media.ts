@@ -12,6 +12,7 @@ import {
   Mp4OutputFormat,
   Output,
   StreamTarget,
+  UrlSource,
   WebMOutputFormat,
   canEncodeVideo,
 } from 'mediabunny'
@@ -55,14 +56,14 @@ export function snapFps(r: number): number {
 }
 
 /**
- * A video file opened for random access. Mediabunny reads only the byte ranges it needs from the File, so a
- * multi-hour recording costs a header parse, not a full read.
+ * A video file opened for random access. Mediabunny reads only the byte ranges it needs, from a picked File or (in the
+ * desktop app, for files opened from the OS) a URL that serves byte ranges, so a multi-hour recording costs a header
+ * parse, not a full read.
  */
 export class Media {
   readonly input: Input
   readonly packets: EncodedPacketSink
   private constructor(
-    readonly file: File,
     input: Input,
     readonly video: InputVideoTrack,
     readonly audio: InputAudioTrack | null,
@@ -72,8 +73,9 @@ export class Media {
     this.packets = new EncodedPacketSink(video)
   }
 
-  static async open(file: File): Promise<Media | null> {
-    const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS })
+  static async open(src: Blob | string): Promise<Media | null> {
+    const source = typeof src === 'string' ? new UrlSource(src, { getRetryDelay: () => null }) : new BlobSource(src)
+    const input = new Input({ source, formats: ALL_FORMATS })
     try {
       if (!(await input.canRead())) return null
       const video = await input.getPrimaryVideoTrack()
@@ -118,7 +120,7 @@ export class Media {
         audio: audio ? { codec: audioName(audio.codec), channels: audio.numberOfChannels, sampleRate: audio.sampleRate } : null,
         canDecode: await video.canDecode().catch(() => false),
       }
-      return new Media(file, input, video, audio, info)
+      return new Media(input, video, audio, info)
     } catch (e) {
       console.warn('Media probe failed', e)
       input.dispose()

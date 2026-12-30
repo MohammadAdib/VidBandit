@@ -13,19 +13,44 @@ import { FxFrames, activeAt, renderStill, touching } from './effects'
 import type { Effect, Images } from './effects'
 import { FxLayer } from './fxlayer'
 
-// Like 3D Viewer: an update reloads into place at once if nothing is open (no different from opening the app again);
-// otherwise the user picks when. One that's put off still lands: it installs by itself the next time the app opens.
+/** A video the desktop app opened from the OS, streamed from disk through `url` (electron/main.cjs). */
+interface DesktopVideo {
+  name: string
+  size: number
+  lastModified: number
+  url: string
+}
+/** Present when running inside the desktop app (electron/preload.cjs). */
+interface Desktop {
+  platform: string
+  onOpen(cb: (video: DesktopVideo | null, error?: string) => void): void
+  onUpdate(cb: (u: { state: 'ready' | 'available'; version: string; url?: string }) => void): void
+  ready(): void
+  restartToUpdate(): void
+}
+const desktop = (window as { desktop?: Desktop }).desktop
+
+// The web app reloads into an update at once if nothing is open (no different from opening it again); otherwise, and
+// always in the desktop app, where updating closes and reopens the window, the user picks when. One that's put off
+// still lands: the web app picks it up next time it opens, the desktop app installs it on quit.
 let updateOffered = false
-function offerUpdate() {
-  if (!file && !loading.classList.contains('show')) return void updateSW(true)
+function offerUpdate(text: string, label: string, apply: () => void, { applyIfIdle = false, later = '' } = {}) {
+  if (applyIfIdle && !file && !loading.classList.contains('show')) return apply()
   if (updateOffered) return
   updateOffered = true
   const note = h(
     'div',
     { class: 'toast glass update', role: 'alert' },
-    h('span', {}, 'A new version is ready.'),
-    h('button', { class: 'btn primary', onclick: () => (note.remove(), updateSW(true)) }, 'Reload'),
-    h('button', { class: 'btn ghost', onclick: () => (note.remove(), (updateOffered = false)) }, 'Later'),
+    h('span', {}, text),
+    h('button', { class: 'btn primary', onclick: () => (note.remove(), apply()) }, label),
+    h('button', {
+      class: 'btn ghost',
+      onclick: () => {
+        note.remove()
+        updateOffered = false
+        if (later) toast(later, 'ok', 5000)
+      },
+    }, 'Later'),
   )
   toasts.append(note)
 }
@@ -50,11 +75,14 @@ function watchForUpdates(url: string, reg: ServiceWorkerRegistration) {
   window.addEventListener('online', () => void check())
 }
 
-const updateSW = registerSW({
-  immediate: true,
-  onNeedRefresh: () => offerUpdate(),
-  onRegisteredSW: (url, reg) => reg && watchForUpdates(url, reg),
-})
+// The desktop app serves its own copy of the site and updates through GitHub Releases instead.
+const updateSW = desktop
+  ? null
+  : registerSW({
+      immediate: true,
+      onNeedRefresh: () => offerUpdate('A new version is ready.', 'Reload', () => void updateSW?.(true), { applyIfIdle: true }),
+      onRegisteredSW: (url, reg) => reg && watchForUpdates(url, reg),
+    })
 
 // ------------------------------------------------------------------- helpers
 type Attrs = Record<string, any>
@@ -124,7 +152,8 @@ const uid = () => crypto.randomUUID()
 
 // ------------------------------------------------------------------- state
 const s: Settings = loadSettings()
-let file: File | null = null
+/** The open video: a picked or dropped File, or one the desktop app streams from disk. */
+let file: Pick<File, 'name' | 'size' | 'lastModified'> | null = null
 let media: Media | null = null
 let thumbs: Thumbnails | null = null
 let objectUrl = ''
@@ -1004,13 +1033,26 @@ async function loadBitmap(blob: Blob): Promise<ImageBitmap> {
   }
 }
 
-async function openFile(f: File) {
-  if (IMAGE_EXT.test(f.name) || f.type.startsWith('image/')) {
+// While a launched file opens, the home screen gives way to the spinner (`opening` on <html>, set by index.html).
+const root = document.documentElement
+let launching = root.classList.contains('opening')
+/** Ends a launch: the file is open, or won't come. */
+function endLaunch() {
+  if (!launching) return
+  launching = false
+  root.classList.remove('opening')
+  if (!file) loading.classList.remove('show')
+}
+
+async function openFile(f: File | DesktopVideo) {
+  // Picked and dropped files are Files; one the desktop app opened from the OS is streamed from disk by URL.
+  const picked = f instanceof File ? f : null
+  if (picked && (IMAGE_EXT.test(picked.name) || picked.type.startsWith('image/'))) {
     if (!file) return toast('Open a video first, then drop the image on it', '', 3500)
-    return void addImage(f)
+    return void addImage(picked)
   }
-  if (!f.type.startsWith('video/') && !VIDEO_EXT.test(f.name) && !f.type.startsWith('audio/')) {
-    return toast(`${f.name} doesn't look like a video`, 'err')
+  if (picked && !picked.type.startsWith('video/') && !VIDEO_EXT.test(picked.name) && !picked.type.startsWith('audio/')) {
+    return toast(`${picked.name} doesn't look like a video`, 'err')
   }
   player.stopHold()
   player.pause()
@@ -1023,10 +1065,10 @@ async function openFile(f: File) {
     thumbs = null
     media?.dispose()
     media = null
-    objectUrl = URL.createObjectURL(f)
-    video.src = objectUrl
+    objectUrl = picked ? URL.createObjectURL(picked) : ''
+    video.src = picked ? objectUrl : (f as DesktopVideo).url
     const [m, played] = await Promise.all([
-      Media.open(f),
+      Media.open(picked ?? (f as DesktopVideo).url),
       waitForMetadata(video).then(
         () => null,
         (e) => e as Error,
@@ -1093,6 +1135,7 @@ async function openFile(f: File) {
     toast((e as Error).message || 'Failed to open video', 'err', 7000)
   } finally {
     loading.classList.remove('show')
+    endLaunch()
   }
 }
 
@@ -2153,12 +2196,39 @@ window.addEventListener('appinstalled', () => {
 const lq = (window as any).launchQueue
 if (lq?.setConsumer) {
   lq.setConsumer(async (params: { files: FileSystemFileHandle[] }) => {
-    if (!params.files?.length) return
+    if (!params.files?.length) return endLaunch()
     openFile(await params.files[0].getFile())
   })
 }
 
+// Desktop app: videos opened from the OS (streamed from disk, however big), and downloaded updates.
+if (desktop) {
+  desktop.onOpen((v, error) => {
+    if (!v) {
+      toast(error || "Couldn't open that file", 'err', 6000)
+      return endLaunch()
+    }
+    void openFile(v)
+  })
+  desktop.onUpdate((u) => {
+    if (u.state === 'ready')
+      offerUpdate(`Version ${u.version} is ready to install.`, 'Restart and update', () => desktop.restartToUpdate(), {
+        later: 'It will install when you close VidBandit.',
+      })
+    else if (u.url) offerUpdate(`Version ${u.version} is available.`, 'Download', () => window.open(u.url, '_blank'))
+  })
+}
+
 // ------------------------------------------------------------------- init
+// Launched with a file (the desktop app, or "Open with" on the installed web app): index.html shows a spinner instead
+// of the home screen from the first paint. Swap in the real one until the file arrives.
+document.querySelector('.loading.boot')?.remove()
+if (launching) {
+  loadingFile.textContent = root.dataset.opening ?? ''
+  loadingMsg.textContent = 'Opening…'
+  loading.classList.add('show')
+  setTimeout(endLaunch, 15000) // nothing came: back to the home screen
+}
 apply(s)
 let tab = 0
 try {
@@ -2176,3 +2246,6 @@ void loadFolder().then((d) => {
   if (!d && s.saveTo === 'folder') set({ saveTo: 'downloads' })
   sync()
 })
+
+// Queued files and update news arrive once everything above is ready for them.
+desktop?.ready()

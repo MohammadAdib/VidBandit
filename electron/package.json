@@ -1,0 +1,23 @@
+{
+  "name": "vidbandit-desktop",
+  "productName": "VidBandit",
+  "version": "1.0.0",
+  "description": "Frame-accurate video player for grabbing clips, GIFs and stills out of long footage",
+  "author": "Mohammad Adib",
+  "homepage": "https://mohammadadib.github.io/VidBandit/",
+  "private": true,
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "pack": "electron-builder --dir --publish never",
+    "dist": "electron-builder --publish never",
+    "smoke": "node scripts/smoke.mjs"
+  },
+  "dependencies": {
+    "electron-updater": "^6.8.11"
+  },
+  "devDependencies": {
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0"
+  }
+}

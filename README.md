@@ -4,10 +4,12 @@
 
 A frame-accurate video player for grabbing clips, GIFs and stills out of long footage.
 Use it [in your browser](https://mohammadadib.github.io/VidBandit/), where videos play straight from your disk, nothing is
-uploaded and it works offline once loaded, or install it from there as an app.
+uploaded and it works offline once loaded. To keep it on your computer, [install the desktop app](#desktop-app) for
+Windows, macOS and Linux, or [install the web app](#web-app) from Chrome or Edge.
 
 **[Open in browser](https://mohammadadib.github.io/VidBandit/)** &nbsp;·&nbsp;
-**[Install](#install)** &nbsp;·&nbsp;
+**[Download for Windows, macOS, Linux](https://github.com/MohammadAdib/VidBandit/releases/latest)** &nbsp;·&nbsp;
+**[Install the web app](#web-app)** &nbsp;·&nbsp;
 **[Keyboard shortcuts](#keyboard-shortcuts)**
 
 ![VidBandit with a sunset video open, two clips kept on the timeline and listed in the Clips panel](docs/screenshots/main.jpg)
@@ -41,18 +43,41 @@ uploaded and it works offline once loaded, or install it from there as an app.
 
 ## Install
 
-Open [VidBandit](https://mohammadadib.github.io/VidBandit/) in Chrome or Edge and click **Install** at the top right. As an
-app it:
+Both give VidBandit its own window and icon, work offline, and open a video you double-click in the window that's
+already open. The desktop app also streams it straight from disk, however big.
 
-- gets its own window and icon, and works offline
-- registers as an **Open with…** handler for video files
-- opens a video you double-click in the window that's already open
+### Desktop app
 
-When a new version is out it asks whether to reload and update, and an app left open checks every half hour. It never
-reloads while a video is open; with nothing open, it just updates.
+| Platform | File on the [latest release](https://github.com/MohammadAdib/VidBandit/releases/latest) |
+| --- | --- |
+| Windows 10 / 11 | `VidBandit-Setup-<version>.exe` |
+| macOS, Apple silicon | `VidBandit-<version>-arm64.dmg` |
+| macOS, Intel | `VidBandit-<version>-x64.dmg` |
+| Linux (x64) | `VidBandit-<version>-x86_64.AppImage` |
 
-Choosing where exports are saved, and saving frames straight into a folder, also need Chrome or Edge. In other browsers they
-go to Downloads.
+- **Windows:** installs for your account only, no admin needed. The installers aren't code-signed yet, so
+  SmartScreen may ask first: *More info › Run anyway*.
+- **macOS:** the app isn't notarized yet. After the first launch is blocked, open
+  *System Settings › Privacy & Security* and click *Open Anyway*.
+- **Linux:** make the AppImage executable (`chmod +x`) and run it. If it doesn't start on a recent Ubuntu,
+  install `libfuse2` (`libfuse2t64` on 24.04 and later).
+
+It shows up in **Open with…** for video files on Windows and macOS, without taking over the app that already opens them.
+On Windows the app's top bar is also the window's title bar.
+
+The desktop app checks for updates when it starts and downloads them in the background, then asks whether to restart
+and update now. If you choose Later, the update installs when you close the app. Unsigned Mac builds can't update
+themselves, so on a Mac it shows a link to the new version instead.
+
+### Web app
+
+Open [VidBandit](https://mohammadadib.github.io/VidBandit/) in Chrome or Edge and click the install button at the top
+right, or the install icon in the address bar. Once installed it registers as an **Open with…** handler for video files.
+When a new version is out it updates right away if no video is open, and otherwise asks before reloading. One left open
+checks for a new version every half hour.
+
+Choosing where exports are saved, and saving frames straight into a folder, need the desktop app, Chrome or Edge. In
+other browsers they go to Downloads.
 
 ## Formats
 
@@ -119,5 +144,19 @@ npm run build    # type-check + production build to dist/
 
 Pushing to `main` builds and deploys the site to GitHub Pages (`.github/workflows/deploy.yml`).
 
-Built with [Mediabunny](https://mediabunny.dev), [gifenc](https://github.com/mattdesl/gifenc) and
-[vite-plugin-pwa](https://vite-pwa-org.netlify.app).
+The desktop app (`electron/`) wraps the same build with [Electron](https://www.electronjs.org) and serves it
+from inside the app, so it works offline:
+
+```bash
+npm --prefix electron install
+npm run desktop                 # build the site and run it in Electron
+npm --prefix electron run pack  # package for this OS into electron/release/
+npm --prefix electron run smoke # launch the packaged app on a test video
+```
+
+To release, bump `version` in `electron/package.json` and push a matching tag (`v1.2.3`).
+`.github/workflows/desktop.yml` builds Windows, macOS and Linux and opens each packaged app on a test video.
+It publishes the release only if all three pass, and installed apps update from that release.
+
+Built with [Mediabunny](https://mediabunny.dev), [gifenc](https://github.com/mattdesl/gifenc),
+[vite-plugin-pwa](https://vite-pwa-org.netlify.app) and [Electron](https://www.electronjs.org).
