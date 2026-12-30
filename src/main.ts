@@ -14,21 +14,47 @@ import { FxFrames, activeAt, renderStill, touching } from './effects'
 import type { Effect, Images } from './effects'
 import { FxLayer } from './fxlayer'
 
-// Updates never reload on their own: with nothing open they apply at once, otherwise the user picks when.
-// An update that's put off installs by itself the next time the app is opened.
+// Like 3D Viewer: an update reloads into place at once if nothing is open (no different from opening the app again);
+// otherwise the user picks when. One that's put off still lands: it installs by itself the next time the app opens.
+let updateOffered = false
+function offerUpdate() {
+  if (!file && !loading.classList.contains('show')) return void updateSW(true)
+  if (updateOffered) return
+  updateOffered = true
+  const note = h(
+    'div',
+    { class: 'toast glass update', role: 'alert' },
+    h('span', {}, 'A new version is ready.'),
+    h('button', { class: 'btn primary', onclick: () => (note.remove(), updateSW(true)) }, 'Reload'),
+    h('button', { class: 'btn ghost', onclick: () => (note.remove(), (updateOffered = false)) }, 'Later'),
+  )
+  toasts.append(note)
+}
+
+/**
+ * Browsers only look for a new version when the page loads, so an app left open would never hear of a deploy. This
+ * looks every half hour, and whenever the app comes back into view or back online.
+ */
+function watchForUpdates(url: string, reg: ServiceWorkerRegistration) {
+  let last = Date.now()
+  const check = async () => {
+    if (reg.installing || !navigator.onLine) return
+    last = Date.now()
+    // A plain fetch first: offline or a server hiccup then just skips this round instead of throwing.
+    const res = await fetch(url, { cache: 'no-store' }).catch(() => null)
+    if (res?.ok) await reg.update().catch(() => {})
+  }
+  setInterval(() => void check(), 30 * 60_000)
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && Date.now() - last > 60_000) void check()
+  })
+  window.addEventListener('online', () => void check())
+}
+
 const updateSW = registerSW({
   immediate: true,
-  onNeedRefresh() {
-    if (!file && !loading.classList.contains('show')) return void updateSW(true)
-    const note = h(
-      'div',
-      { class: 'toast glass update' },
-      h('span', {}, 'A new version is ready.'),
-      h('button', { class: 'btn', onclick: () => updateSW(true) }, 'Reload'),
-      h('button', { class: 'btn ghost', onclick: () => note.remove() }, 'Later'),
-    )
-    toasts.append(note)
-  },
+  onNeedRefresh: () => offerUpdate(),
+  onRegisteredSW: (url, reg) => reg && watchForUpdates(url, reg),
 })
 
 // ------------------------------------------------------------------- helpers
