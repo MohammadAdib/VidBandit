@@ -1820,7 +1820,8 @@ async function runJob(b: Batch, job: Job) {
           end,
           audio: job.audio,
           plan: job.video!,
-          process: job.fx.length ? new FxFrames(job.fx, images, first, m.info.fps).process : undefined,
+          // Drawn at the output size: frames arrive full size and are shrunk as they're drawn.
+          process: job.fx.length ? new FxFrames(job.fx, images, first, m.info.fps, { width: job.video!.width, height: job.video!.height }).process : undefined,
           onProgress,
         })
     job.exp = exp

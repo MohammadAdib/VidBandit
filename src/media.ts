@@ -15,6 +15,7 @@ import {
   WebMOutputFormat,
   canEncodeVideo,
 } from 'mediabunny'
+import { Nv12Frames } from './nv12'
 import type { InputAudioTrack, InputVideoTrack, OutputFormat, StreamTargetChunk, VideoCodec, VideoSample } from 'mediabunny'
 
 // ------------------------------------------------------------------- probing
@@ -302,8 +303,8 @@ export interface ClipJob {
   end: number
   audio: boolean
   plan: VideoPlan
-  /** Burns effects into each frame. */
-  process?: (sample: VideoSample) => CanvasImageSource
+  /** Draws each frame with its effects, at the plan's size. */
+  process?: (sample: VideoSample) => HTMLCanvasElement
   onProgress?: (p: number) => void
 }
 
@@ -469,47 +470,72 @@ export class ClipExport {
     const output = new Output({ format, target: tgt })
     const { width, height, fps } = media.info
     const resize = plan.width !== width || plan.height !== height
-    const conversion = await Conversion.init({
-      input: media.input,
-      output,
-      tracks: 'primary',
-      trim: { start: job.start, end: job.end },
-      video: render
-        ? {
-            ...(resize ? { width: plan.width, height: plan.height, fit: 'fill' as const } : {}),
-            frameRate: plan.fps < fps - 0.01 ? plan.fps : undefined,
-            // Frames reach process() already resized, so effects are drawn at the output size.
-            process: job.process,
-            processedWidth: job.process ? plan.width : undefined,
-            processedHeight: job.process ? plan.height : undefined,
-            codec: render.codec,
-            bitrate: render.bitrate,
-            forceTranscode: true,
-          }
-        : {},
-      // Sound is always copied untouched when there is any.
-      audio: job.audio ? {} : { discard: true },
-      // Copies keep the original packets: MP4/MOV get a short pre-roll from the previous key frame that an edit list
-      // hides, so playback still starts on the exact frame.
-      copy: { boundaryPolicy: 'expand' },
-      showWarnings: false,
-    })
-    this.conversion = conversion
-    if (!conversion.isValid) {
-      const why = conversion.discardedTracks.map((d) => `${d.track.type}: ${d.reason.replace(/_/g, ' ')}`).join(', ')
-      await output.cancel().catch(() => {})
-      throw new Error(`This clip can't be written${why ? ` (${why})` : ''}.`)
-    }
-    conversion.onProgress = (p) => job.onProgress?.(p)
-    if (this.canceled) await conversion.cancel()
-    await conversion.execute()
+    // Frames that need drawing (effects, a new size) are drawn at the output size, then turned into NV12 on the GPU,
+    // the encoder's own format. Untouched frames go straight from the decoder to the encoder.
+    const draw = render ? (job.process ?? (resize ? scaler(plan.width, plan.height) : null)) : null
+    const gpu = draw ? Nv12Frames.create(plan.width, plan.height) : null
+    const process = draw
+      ? (sample: VideoSample) => {
+          const picture = draw(sample)
+          return gpu?.frame(picture, sample) ?? picture
+        }
+      : undefined
+    try {
+      const conversion = await Conversion.init({
+        input: media.input,
+        output,
+        tracks: 'primary',
+        trim: { start: job.start, end: job.end },
+        video: render
+          ? {
+              frameRate: plan.fps < fps - 0.01 ? plan.fps : undefined,
+              process,
+              processedWidth: process ? plan.width : undefined,
+              processedHeight: process ? plan.height : undefined,
+              codec: render.codec,
+              bitrate: render.bitrate,
+              forceTranscode: true,
+            }
+          : {},
+        // Sound is always copied untouched when there is any.
+        audio: job.audio ? {} : { discard: true },
+        // Copies keep the original packets: MP4/MOV get a short pre-roll from the previous key frame that an edit list
+        // hides, so playback still starts on the exact frame.
+        copy: { boundaryPolicy: 'expand' },
+        showWarnings: false,
+      })
+      this.conversion = conversion
+      if (!conversion.isValid) {
+        const why = conversion.discardedTracks.map((d) => `${d.track.type}: ${d.reason.replace(/_/g, ' ')}`).join(', ')
+        await output.cancel().catch(() => {})
+        throw new Error(`This clip can't be written${why ? ` (${why})` : ''}.`)
+      }
+      conversion.onProgress = (p) => job.onProgress?.(p)
+      if (this.canceled) await conversion.cancel()
+      await conversion.execute()
 
-    const copied = !render
-    if (buffer) {
-      const blob = new Blob([buffer.buffer!], { type: mime })
-      return { blob, bytes: blob.size, ext, copied }
+      const copied = !render
+      if (buffer) {
+        const blob = new Blob([buffer.buffer!], { type: mime })
+        return { blob, bytes: blob.size, ext, copied }
+      }
+      return { blob: null, bytes, ext, copied }
+    } finally {
+      gpu?.dispose()
     }
-    return { blob: null, bytes, ext, copied }
+  }
+}
+
+/** Draws each frame at a new size, smoothly, for exports that shrink the video without effects. */
+function scaler(width: number, height: number) {
+  const canvas = document.createElement('canvas')
+  canvas.width = width
+  canvas.height = height
+  const ctx = canvas.getContext('2d', { alpha: false })!
+  return (sample: VideoSample) => {
+    ctx.imageSmoothingQuality = 'high'
+    sample.draw(ctx, 0, 0, width, height)
+    return canvas
   }
 }
 
