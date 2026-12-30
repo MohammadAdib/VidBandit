@@ -1,4 +1,3 @@
-import './style.css'
 import { registerSW } from 'virtual:pwa-register'
 import { ClipExport, ConversionCanceledError, Media, Thumbnails, VIDEO_QUALITIES, estimateBytes, planVideo } from './media'
 import type { ClipTarget, VideoPlan, VideoQuality } from './media'
@@ -211,6 +210,7 @@ const flashEl = h('div', { class: 'frame-flash' })
 const playerEl = h('div', { class: 'player needs-media' }, video, flashEl, osd)
 const player = new Player(video)
 const fx = new FxLayer(playerEl, video, () => ({ list: effects, frame: player.frame, images }))
+
 video.addEventListener('click', () => {
   // With an effect picked, a click on the picture just lets go of it.
   if (fx.selected) return fx.select(null)

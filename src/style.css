@@ -92,7 +92,8 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 .hero-logo svg { width: 100%; height: 100%; stroke: none; }
 @keyframes float { 50% { transform: translateY(-8px) rotate(-2deg); } }
 .hero h1 {
-  font-size: clamp(26px, 5vw, 44px); line-height: 1.1; margin: 0 0 10px; letter-spacing: -.03em; font-weight: 750;
+  font-size: clamp(26px, 5vw, 44px); line-height: 1.1; letter-spacing: -.03em; font-weight: 750;
+  padding-bottom: .15em; margin: 0 0 calc(10px - .15em); /* room for descenders: the gradient only paints inside the box */
   background: linear-gradient(180deg, #fff, #aab2c5); -webkit-background-clip: text; background-clip: text; color: transparent;
 }
 .hero-sub { color: var(--muted); font-size: 15px; margin: 0 0 26px; }
@@ -283,12 +284,14 @@ body:not(.has-media) .needs-media { display: none !important; }
 .toasts { bottom: calc(var(--tl-h) + 30px); }
 
 /* ---------------------------------------------------------------- player */
+/* The picture always fits whole between the top bar and the controls; only passing things (the effect bar, notes) float over it. */
 .player {
   position: absolute; top: 70px; left: 12px; right: 12px; bottom: calc(var(--tl-h) + 24px); z-index: 2;
-  display: grid; place-items: center; transition: right .28s cubic-bezier(.2,.8,.2,1);
+  transition: right .28s cubic-bezier(.2,.8,.2,1), bottom .28s cubic-bezier(.2,.8,.2,1);
 }
 .panel-open .player { right: calc(var(--panel-w) + 24px); }
-.player video { width: 100%; height: 100%; object-fit: contain; display: block; outline: none; cursor: pointer; }
+/* Pinned to the box: a percentage height alone would let the video size itself from its width and run under the controls. */
+.player video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; outline: none; cursor: pointer; }
 .player video::-webkit-media-controls { display: none !important; }
 .osd {
   position: absolute; top: 14px; left: 50%; transform: translateX(-50%); z-index: 3; padding: 8px 14px;
@@ -561,7 +564,8 @@ body:not(.has-media) .needs-media { display: none !important; }
   .menu.up { top: auto; bottom: calc(var(--tl-h) + 20px); }
   .panel { bottom: calc(var(--tl-h) + 24px); top: auto; height: 46vh; }
   .panel.closed { transform: translateY(calc(100% + var(--tl-h) + 40px)); }
-  .panel-open .player { right: 12px; }
+  /* The clips sheet covers the lower screen: the picture moves up above it. */
+  .panel-open .player { right: 12px; bottom: calc(var(--tl-h) + 36px + 46vh); }
   .transport { overflow-x: auto; scrollbar-width: none; }
   .transport .hide-sm, .tc .dur, .hint, .sel-times, .sel-name { display: none; }
   .btn.play { width: 44px; height: 44px !important; }

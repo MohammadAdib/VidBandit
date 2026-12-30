@@ -12,6 +12,10 @@
     <link rel="apple-touch-icon" href="/apple-touch-icon-180x180.png" />
     <meta property="og:title" content="VidBandit" />
     <meta property="og:description" content="Grab frame-accurate clips and stills out of hours-long videos, right in your browser. Nothing is uploaded." />
+    <!-- Linked here, not imported from the script, so it applies before first paint in development too. -->
+    <link rel="stylesheet" href="/src/style.css" />
+    <!-- Paints before the stylesheet arrives: the right background, and no full-width icons in the meantime. -->
+    <style>html,body{margin:0;background:#0a0b10;color:#e8ebf2}</style>
   </head>
   <body>
     <div id="app">
@@ -21,13 +25,13 @@
       <section id="hero" class="hero">
         <div class="hero-card">
           <div class="hero-logo">
-            <svg viewBox="0 0 512 512" aria-hidden="true"><g transform="translate(270 256)"><path d="M-120-150 160 0-33 0Z" fill="#5ee7ff"/><path d="M160 0-120 150-33 0Z" fill="#ec4899"/><path d="M-120 150-120-150-33 0Z" fill="#8b5cf6"/></g></svg>
+            <svg viewBox="0 0 512 512" width="84" height="84" aria-hidden="true"><g transform="translate(270 256)"><path d="M-120-150 160 0-33 0Z" fill="#5ee7ff"/><path d="M160 0-120 150-33 0Z" fill="#ec4899"/><path d="M-120 150-120-150-33 0Z" fill="#8b5cf6"/></g></svg>
           </div>
           <h1>Drop a video anywhere</h1>
           <p class="hero-sub">Plays straight from your disk, even hours-long files. Nothing is uploaded.</p>
           <div class="hero-actions">
             <button class="btn primary lg" data-action="open">
-              <svg viewBox="0 0 24 24"><path d="M4 20h16M12 4v12m0-12 5 5m-5-5L7 9"/></svg>
+              <svg viewBox="0 0 24 24" width="18" height="18"><path d="M4 20h16M12 4v12m0-12 5 5m-5-5L7 9"/></svg>
               Open video
             </button>
           </div>

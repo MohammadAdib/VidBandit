@@ -1,47 +1,113 @@
+<img src="public/favicon.svg" width="112" align="right" alt="">
+
 # VidBandit
 
-**Live:** https://mohammadadib.github.io/VidBandit/
+A frame-accurate video player for grabbing clips, GIFs and stills out of long footage.
+Use it [in your browser](https://mohammadadib.github.io/VidBandit/), where videos play straight from your disk, nothing is
+uploaded and it works offline once loaded, or install it from there as an app.
 
-A fast, installable (PWA) video player for grabbing frame-accurate clips and stills out of long footage. The video plays straight from your disk, so a 3-hour recording opens as fast as a 3-second one, and nothing is uploaded.
+**[Open in browser](https://mohammadadib.github.io/VidBandit/)** &nbsp;·&nbsp;
+**[Install](#install)** &nbsp;·&nbsp;
+**[Keyboard shortcuts](#keyboard-shortcuts)**
 
-## What it does
+![VidBandit with a sunset video open, two clips kept on the timeline and listed in the Clips panel](docs/screenshots/main.jpg)
 
-- **Opens anything Chrome can play** (MP4, MOV, WebM, MKV · H.264, HEVC, AV1, VP9) by reference: only the bytes being shown are read. A 2-hour, 900 MB file opens in about a third of a second.
-- **Trim with two handles** at the ends of the timeline. Click one (or press `[` / `]`) and `←` `→` move it a frame at a time. Right-click the timeline to set the start or end at any point.
-- **Frame-accurate timeline**: zoom smoothly from the whole video down to single frames, around the playhead (or the pointer, with Shift). Middle-drag pans. Decoded filmstrip, a scrollbar along the bottom, snapping, and a hover readout.
-- **Frame stepping**: `←` `→` step one frame; hold to scrub at a set rate (10 fps by default).
-- **One-click mute**: while the player is muted, exports leave the sound out.
-- **Clips**: keep trims as clips, each with a thumbnail. Click one to zoom to it; click its start or end to nudge that edge frame by frame. Right-click to play, export or delete.
-- **Blur, pixelate and images**: drop boxes on the video, drag and resize them, for the whole video or just the trimmed part. The live preview is drawn by the same code that burns them into exports and stills.
-- **Original quality by default**: plain cuts copy the original packets with no re-encode (a 5-second clip from a 2-hour file is written in ~35 ms; an MP4 edit list hides the lead-in to the previous key frame). Clips with effects are re-encoded at full resolution, in the source codec where possible, at a bitrate above the original. Stills are full-resolution PNG.
-- **Smaller when you want it**: High, Medium (up to 1080p) and Small (up to 720p, 30 fps) re-encode to H.264 MP4, never above a share of the original's bitrate, each with its size estimated up front.
-- **GIF**: pick the size, frame rate (up to 50 fps), colors (32–256), dithering and looping. Each frame gets its own palette, ordered dithering keeps gradients smooth without shimmer, and areas that hold still are reused from the frame before, so a mostly-still clip comes out many times smaller. Blur and images are burned in.
-- **Choose where it goes**: Export asks how, then where to save (a folder for Export all), then shows progress in a dialog that holds the app until it finishes or you cancel. Saved frames can go straight into a folder you pick once, with no prompts (Chrome, Edge; other browsers use Downloads).
-- Works offline. Once installed it registers as an **Open with…** handler for video files.
+<table>
+  <tr>
+    <td><img src="docs/screenshots/trim.jpg" alt="The timeline zoomed in to single frames, with the end handle picked and its time shown"></td>
+    <td><img src="docs/screenshots/effects.jpg" alt="A pixelate box over a sailboat and a logo in the corner, with the effect bar above"></td>
+  </tr>
+  <tr>
+    <td align="center"><b>Trim to the exact frame</b> with a handle at each end</td>
+    <td align="center"><b>Pixelate, blur or add a logo</b>, burned into exports</td>
+  </tr>
+  <tr>
+    <td><img src="docs/screenshots/export.jpg" alt="The export dialog with Original, High, Medium and Small, each with its size"></td>
+    <td><img src="docs/screenshots/gif.jpg" alt="The export dialog set to GIF, with size, frame rate, colors, dithering and loop"></td>
+  </tr>
+  <tr>
+    <td align="center"><b>Original quality by default</b>, smaller when you want it</td>
+    <td align="center"><b>GIFs</b> with every setting at hand</td>
+  </tr>
+  <tr>
+    <td><img src="docs/screenshots/done.jpg" alt="The export dialog after saving two clips into a folder"></td>
+    <td><img src="docs/screenshots/info.jpg" alt="The video info card: codec, resolution, frame rate, key frames and bitrate"></td>
+  </tr>
+  <tr>
+    <td align="center"><b>Export every clip</b> in one go, into a folder</td>
+    <td align="center"><b>Everything about the file</b>, a key press away</td>
+  </tr>
+</table>
 
-## Keys
+## Install
+
+Open [VidBandit](https://mohammadadib.github.io/VidBandit/) in Chrome or Edge and click **Install** at the top right. As an
+app it:
+
+- gets its own window and icon, and works offline
+- registers as an **Open with…** handler for video files
+- opens a video you double-click in the window that's already open
+
+When a new version is out it asks whether to reload and update, and an app left open checks every half hour. It never
+reloads while a video is open; with nothing open, it just updates.
+
+Choosing where exports are saved, and saving frames straight into a folder, also need Chrome or Edge. In other browsers they
+go to Downloads.
+
+## Formats
+
+| | |
+| --- | --- |
+| **Opens** | MP4, MOV, M4V, WebM and MKV, in H.264, HEVC, AV1 or VP9: whatever the browser can play |
+| **Exports** | Plain cuts: the original video and sound, untouched, as MP4 (or WebM, MOV or MKV for codecs MP4 can't hold). Re-encodes as MP4. GIF. Frames as PNG |
+
+Only the parts of a file being shown are read, so a 3-hour recording opens as quickly as a 3-second one.
+
+## Features
+
+- **Speed:** a 2-hour, 900 MB video opens in about a third of a second, and a 5-second clip from it is saved in about 35 ms.
+  Re-encodes and effects run on the GPU: 8 seconds of 1080p60 becomes a 720p clip in 1.7 s, or a 480p GIF in 1.4 s, measured
+  in Chrome on a laptop with Intel Arc graphics
+- **Timeline:** zoom smoothly from the whole video down to single frames, around the playhead (or the pointer, with
+  `Shift`). Middle-drag pans. A filmstrip, snapping and a hover readout
+- **Trim:** a handle at each end of the timeline. Click one, or press `[` / `]`, and `←` `→` move it a frame at a time.
+  Right-click the timeline to start or end anywhere
+- **Clips:** keep trims as clips, each with a thumbnail. Click one to zoom to it, click its start or end to nudge that edge,
+  and export one or all of them
+- **Blur, pixelate and images:** boxes you drag and resize on the video, for the whole video or just the trimmed part. The
+  preview is drawn by the same code that burns them into exports and frames
+- **Original quality by default:** plain cuts copy the original untouched, in a blink. With effects, it's re-encoded at full
+  resolution above the original bitrate. High, Medium (up to 1080p) and Small (up to 720p) trade quality for size, each with
+  its size estimated up front
+- **GIF:** size, frame rate up to 50 fps, 32 to 256 colors, dithering and looping. Parts of the picture that hold still are
+  reused from the frame before, so a mostly still clip comes out many times smaller
+- **Frames:** save the frame on screen as a full-resolution PNG, or copy it, with any effects on it
+- **Sound:** mute the player and exports leave the sound out
+- **Picks up where you left off:** each video's position, trim, clips and effects are back when you open it again
+
+## Keyboard shortcuts
 
 | | |
 | --- | --- |
 | `Space` / `K` | Play / pause |
-| `←` `→` (hold) | Step a frame (scrub) |
+| `←` `→` (hold) | Step a frame (hold to scrub) |
+| `Shift+←` `→` / `Ctrl+←` `→` | Jump 1 s / 10 s |
 | `[` `]`, then `←` `→` | Pick the start / end handle and move it a frame |
-| `I` `O` | Start / end at the playhead |
-| Drag on the timeline | Scrub (trims only change from the handles) |
+| `I` / `O` | Start / end at the playhead |
 | `Esc` | Let go, then reset to the whole video |
-| `E` / `Shift+E` | Export / export all clips (`↑` `↓` pick the quality, `Enter` goes) |
 | `C` | Keep the trim as a clip |
+| `E` / `Shift+E` | Export / export all clips (`↑` `↓` pick the quality, `Enter` goes) |
 | `B` | Add a blur |
-| `S` / `Shift+S` | Save frame / copy frame |
+| `S` / `Shift+S` | Save / copy the frame |
 | `M` | Mute (exports too) |
-| `J` `L` | Shuttle back / forward |
-| Scroll, pinch, `+` `−` | Zoom at the playhead |
-| `Shift` + scroll | Zoom at the pointer |
-| Middle-drag, `Alt` + scroll | Pan |
-| `\` `Z` | Show whole video / zoom to the trim |
-| Right-click | Clip, effect and timeline options |
+| `J` / `L` | Shuttle back / forward |
+| Scroll, pinch, `+` `−` | Zoom at the playhead (`Shift` + scroll: at the pointer) |
+| Middle-drag, `Alt` + scroll | Pan the timeline |
+| `\` / `Z` | Show the whole video / zoom to the trim |
+| `D` | Video info |
+| `Ctrl+O` | Open a video |
 
-Press <kbd>?</kbd> in the app for the full list.
+On a Mac, `Ctrl` is `⌘`. Press `?` in the app for the full list.
 
 ## Develop
 
@@ -51,6 +117,7 @@ npm run dev      # http://localhost:5173/VidBandit/
 npm run build    # type-check + production build to dist/
 ```
 
-Pushing to `main` builds and deploys to GitHub Pages via `.github/workflows/deploy.yml`.
+Pushing to `main` builds and deploys the site to GitHub Pages (`.github/workflows/deploy.yml`).
 
-Built with [Mediabunny](https://mediabunny.dev) (demuxing, packet-copy trimming, WebCodecs encode/decode) and [vite-plugin-pwa](https://vite-pwa-org.netlify.app).
+Built with [Mediabunny](https://mediabunny.dev), [gifenc](https://github.com/mattdesl/gifenc) and
+[vite-plugin-pwa](https://vite-pwa-org.netlify.app).
