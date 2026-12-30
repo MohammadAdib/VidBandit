@@ -1,7 +1,9 @@
 import './style.css'
 import { registerSW } from 'virtual:pwa-register'
-import { ClipExport, ConversionCanceledError, Media, Thumbnails, exportFormat } from './media'
-import type { ClipTarget } from './media'
+import { ClipExport, ConversionCanceledError, Media, Thumbnails, VIDEO_QUALITIES, estimateBytes, planVideo } from './media'
+import type { ClipTarget, VideoPlan, VideoQuality } from './media'
+import { GIF_COLORS, GIF_SIZES, GifExport, gifFrames, gifRates, gifSize } from './gif'
+import type { GifOptions } from './gif'
 import { Player } from './player'
 import { Timeline } from './timeline'
 import type { Clip, ContextInfo, Handle, Range } from './timeline'
@@ -363,7 +365,7 @@ const settingsPop = h(
       h(
         'p',
         { class: 'note' },
-        'Exports always keep the original quality. Plain cuts copy the original video untouched, in a blink. Clips with blur or images are re-encoded at full resolution and a higher bitrate than the original. Frames save as lossless PNG.',
+        'Export lets you pick the quality each time and remembers your pick. Original, the default, copies plain cuts untouched, in a blink; clips with blur or images are re-encoded at full resolution above the original bitrate. High, Medium, Small and GIF trade quality for size. Frames save as lossless PNG.',
       ),
     ),
   ),
@@ -1386,6 +1388,8 @@ async function saveStill(copy = false) {
 // ------------------------------------------------------------------- export
 /** Where an export lands: the file picked in a Save dialog, a picked folder (several clips), or Downloads. */
 type Dest = { kind: 'file'; handle: FileSystemFileHandle } | { kind: 'dir'; handle: FileSystemDirectoryHandle } | { kind: 'download' }
+/** One thing to export: the trim, a clip, or one of several clips. */
+type Item = { range: Range; label?: string; whole?: boolean }
 
 interface Job {
   range: Range
@@ -1394,7 +1398,10 @@ interface Job {
   mime: string
   audio: boolean
   fx: Effect[]
-  exp: ClipExport | null
+  /** How a video export comes out; null for a GIF. */
+  video: VideoPlan | null
+  gif: GifOptions | null
+  exp: { cancel(): void } | null
   canceled: boolean
 }
 
@@ -1411,6 +1418,8 @@ interface Batch {
   canceled: boolean
 }
 let batch: Batch | null = null
+/** Choosing how to export: the dialog is up and nothing has started yet. */
+let setup: { items: Item[]; media: Media; picking: boolean } | null = null
 const exporting = () => !!batch && !batch.canceled && batch.done.length + batch.failed.length < batch.jobs.length
 
 type Pickers = {
@@ -1423,38 +1432,76 @@ let lastSaved: FileSystemHandle | null = null
 
 function exportTrim() {
   const c = linkedClip()
-  void startExport([{ range: trim(), label: c?.name, whole: !isTrimmed() }])
+  openSetup([{ range: trim(), label: c?.name, whole: !isTrimmed() }])
 }
 function exportClip(c: Clip) {
-  void startExport([{ range: c, label: c.name }])
+  openSetup([{ range: c, label: c.name }])
 }
 function exportAll() {
   if (!clips.length) return toast('No clips yet. Trim the video and press C to keep one.', '', 3000)
-  void startExport(clips.map((c) => ({ range: c, label: c.name })))
+  openSetup(clips.map((c) => ({ range: c, label: c.name })))
 }
 
-function makeJob(m: Media, r: Range, audio: boolean, label?: string, whole = false): Job {
+const QUALITY_NAMES: Record<VideoQuality, string> = { original: 'Original', high: 'High', medium: 'Medium', small: 'Small' }
+const itemFrames = (it: Item) => it.range.last - it.range.first + 1
+const num = (v: number) => String(+v.toFixed(2))
+const fmtRate = (b: number) => (b >= 1e6 ? `${(b / 1e6).toFixed(1)} Mbps` : `${Math.round(b / 1e3)} kbps`)
+
+/** The GIF settings as they apply to this video: a size or rate it doesn't reach falls back to its own. */
+function gifOptions(m: Media): GifOptions {
+  const { width: W, height: H, fps } = m.info
+  const rates = gifRates(fps)
+  return {
+    ...gifSize(W, H, s.gifSize || Infinity),
+    fps: s.gifFps && s.gifFps < rates[0] - 0.01 ? s.gifFps : rates[0],
+    colors: GIF_COLORS.includes(s.gifColors) ? s.gifColors : 256,
+    dither: s.gifDither,
+    loop: s.gifLoop,
+  }
+}
+
+function makeJob(m: Media, it: Item, audio: boolean): Job {
+  const r = it.range
   // A snapshot, so later edits to the effects don't change what this export renders.
   const used = touching(effects, r).map((e) => ({ ...e }))
-  const stem = label ? `${safe(baseName())}_${safe(label)}` : whole ? safe(baseName()) : `${safe(baseName())}_${stamp(r.first, player.fps)}-${stamp(r.last, player.fps)}`
-  const name = `${stem}${!audio && m.audio ? '_muted' : ''}${whole && audio && !used.length ? '_copy' : ''}`
-  const { ext, mime } = exportFormat(m, used.length > 0)
-  return { range: { ...r }, name, ext, mime, audio, fx: used, exp: null, canceled: false }
+  const stem = it.label
+    ? `${safe(baseName())}_${safe(it.label)}`
+    : it.whole
+      ? safe(baseName())
+      : `${safe(baseName())}_${stamp(r.first, player.fps)}-${stamp(r.last, player.fps)}`
+  const base = { range: { ...r }, fx: used, exp: null, canceled: false }
+  if (s.exportAs === 'gif') return { ...base, name: stem, ext: '.gif', mime: 'image/gif', audio: false, video: null, gif: gifOptions(m) }
+  const plan = planVideo(m, s.videoQuality, used.length > 0)
+  let name = `${stem}${plan.quality === 'original' ? '' : `_${plan.quality}`}${!audio && m.audio ? '_muted' : ''}`
+  // The whole video never suggests the original's own name, so saving beside it can't replace it.
+  if (it.whole && name === stem) name += plan.copy ? '_copy' : '_edited'
+  return { ...base, name, ext: plan.ext, mime: plan.mime, audio, video: plan, gif: null }
+}
+
+/** Export, E, a clip's Export or Export all: the dialog opens on the choices first. */
+function openSetup(items: Item[]) {
+  if (!file || !media) return toast('This format can be played but not cut', 'err')
+  if (dialogUp() || !items.length) return
+  hideMenu()
+  setup = { items, media, picking: false }
+  showDialog()
+  renderExport()
 }
 
 /**
- * Asks where to save, then runs the export behind a dialog that blocks the app until it's done or canceled.
- * Must be called straight from a click or key press: the browser only opens its pickers during a user gesture.
+ * Asks where to save, then runs the export. Reached straight from the Export button or Enter: the browser only opens
+ * its Save dialog during a click or key press, so nothing here may wait before asking.
  */
-async function startExport(items: { range: Range; label?: string; whole?: boolean }[]) {
-  if (!file || !media) return toast('This format can be played but not cut', 'err')
-  if (exporting() || !items.length) return
-  const m = media
+async function confirmSetup() {
+  const st = setup
+  if (!st || st.picking) return
+  const m = st.media
+  if (media !== m) return dismissExport()
   const audio = clipHasAudio()
-  const jobs = items.map((it) => makeJob(m, it.range, audio, it.label, it.whole))
-  hideMenu()
+  const jobs = st.items.map((it) => makeJob(m, it, audio))
   let dest: Dest = { kind: 'download' }
   const startIn = lastSaved ?? (s.saveTo === 'folder' && outDir ? outDir : 'videos')
+  st.picking = true
   try {
     if (jobs.length === 1 && pickers.showSaveFilePicker) {
       const j = jobs[0]
@@ -1462,7 +1509,7 @@ async function startExport(items: { range: Range; label?: string; whole?: boolea
         id: 'vidbandit-export',
         startIn,
         suggestedName: `${j.name}${j.ext}`,
-        types: [{ description: 'Video', accept: { [j.mime]: [j.ext] } }],
+        types: [{ description: j.gif ? 'GIF' : 'Video', accept: { [j.mime]: [j.ext] } }],
       })
       dest = { kind: 'file', handle }
     } else if (jobs.length > 1 && pickers.showDirectoryPicker) {
@@ -1470,13 +1517,19 @@ async function startExport(items: { range: Range; label?: string; whole?: boolea
       dest = { kind: 'dir', handle }
     }
   } catch (e) {
-    // Closing the picker just means "not now".
+    // Closing the Save dialog just goes back to the choices.
     if ((e as Error).name !== 'AbortError') toast(`Couldn't save there: ${(e as Error).message}`, 'err', 6000)
     return
+  } finally {
+    st.picking = false
   }
+  if (setup !== st || media !== m) return
   if (dest.kind !== 'download') lastSaved = dest.handle
-  if (media !== m) return
-  openExport({ jobs, dest, done: [], failed: [], p: 0, t0: performance.now(), t1: 0, canceled: false })
+  setup = null
+  const b: Batch = { jobs, dest, done: [], failed: [], p: 0, t0: performance.now(), t1: 0, canceled: false }
+  batch = b
+  renderExport()
+  void runBatch(b)
 }
 
 // The dialog
@@ -1485,12 +1538,14 @@ const xTitle = h('h3', { id: 'x-title' })
 const xClose = btn('close', 'Cancel export (Esc)', () => dismissExport())
 const xName = h('div', { class: 'x-name' })
 const xSub = h('div', { class: 'x-sub' })
+const xOpts = h('div', { class: 'x-opts' })
 const xFill = h('i')
 const xPct = h('span', {})
 const xEta = h('span', {})
 const xProgress = h('div', { class: 'x-progress' }, h('div', { class: 'bar' }, xFill), h('div', { class: 'x-nums' }, xPct, xEta))
 const xList = h('div', { class: 'x-list' })
-const xBtn = h('button', { class: 'btn lg', onclick: () => dismissExport() })
+const xAlt = h('button', { class: 'btn lg ghost x-alt', onclick: () => dismissExport() }, 'Cancel')
+const xBtn = h('button', { class: 'btn lg', onclick: () => (setup ? void confirmSetup() : dismissExport()) })
 const exportDlg = h(
   'div',
   {
@@ -1498,10 +1553,20 @@ const exportDlg = h(
     role: 'dialog',
     'aria-modal': 'true',
     'aria-labelledby': 'x-title',
-    // Clicking outside closes a finished export; while it runs only Cancel (or Esc) stops it.
+    // Clicking outside closes the choices or a finished export; while one runs only Cancel (or Esc) stops it.
     onclick: (e: MouseEvent) => e.target === exportDlg && !exporting() && dismissExport(),
   },
-  h('div', { class: 'xbox glass' }, h('div', { class: 'x-head' }, xIcon, xTitle, xClose), xName, xSub, xProgress, xList, h('div', { class: 'x-btns' }, xBtn)),
+  h(
+    'div',
+    { class: 'xbox glass' },
+    h('div', { class: 'x-head' }, xIcon, xTitle, xClose),
+    xName,
+    xSub,
+    xOpts,
+    xProgress,
+    xList,
+    h('div', { class: 'x-btns' }, xAlt, xBtn),
+  ),
 )
 app.append(exportDlg)
 const dialogUp = () => exportDlg.classList.contains('show')
@@ -1510,8 +1575,7 @@ function setInert(on: boolean) {
   for (const el of app.children) if (el !== exportDlg) (el as HTMLElement).inert = on
 }
 
-function openExport(b: Batch) {
-  batch = b
+function showDialog() {
   player.stopHold()
   if (player.playing) player.pause()
   help.classList.remove('show')
@@ -1520,12 +1584,20 @@ function openExport(b: Batch) {
   fx.select(null)
   setInert(true)
   exportDlg.classList.add('show')
-  renderExport()
-  void runBatch(b)
+}
+function hideDialog() {
+  exportDlg.classList.remove('show', 'setup', 'done', 'failed')
+  setInert(false)
 }
 
-/** Esc, ×, Cancel or Done: stops an export that's still running, or closes the finished one. */
+/** Esc, ×, Cancel or Done: closes the choices, stops an export that's still running, or closes the finished one. */
 function dismissExport() {
+  if (setup) {
+    // The Save dialog is open on top: it decides first.
+    if (setup.picking) return
+    setup = null
+    return hideDialog()
+  }
   const b = batch
   if (!b) return
   if (exporting()) {
@@ -1537,17 +1609,146 @@ function dismissExport() {
     toast(b.done.length ? `Export canceled. ${b.done.length} of ${b.jobs.length} saved.` : 'Export canceled', '', 2600)
   }
   batch = null
-  exportDlg.classList.remove('show', 'done', 'failed')
-  setInert(false)
+  hideDialog()
 }
 
 const fmtSecs = (s: number) => (s < 60 ? `${Math.max(1, Math.round(s))} s` : `${Math.floor(s / 60)} min ${String(Math.round(s % 60)).padStart(2, '0')} s`)
 const fmtTook = (ms: number) => (ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(1)} s`)
 const where = (d: Dest) => (d.kind === 'download' ? 'your Downloads' : d.kind === 'dir' ? `“${d.handle.name}”` : '')
 
+/** A segmented choice bound to a setting; picking one redraws the dialog. */
+function xseg<K extends keyof Settings>(label: string | null, key: K, opts: [Settings[K], string, string?][], cur: Settings[K]) {
+  const wrap = h(
+    'div',
+    { class: 'seg', role: 'radiogroup', 'aria-label': label ?? 'Format' },
+    ...opts.map(([v, text, tip]) =>
+      h(
+        'button',
+        {
+          class: v === cur ? 'active' : '',
+          role: 'radio',
+          'aria-checked': String(v === cur),
+          title: tip,
+          onclick: () => {
+            set({ [key]: v } as Partial<Settings>)
+            renderExport()
+          },
+        },
+        text,
+      ),
+    ),
+  )
+  return label ? h('div', { class: 'x-ctl' }, h('label', {}, label), wrap) : h('div', { class: 'x-kind' }, wrap)
+}
+
+function videoChoices(m: Media, items: Item[], secs: number) {
+  const { width: W, height: H, fps } = m.info
+  const anyFx = items.some((it) => touching(effects, it.range).length > 0)
+  const audio = clipHasAudio()
+  return h(
+    'div',
+    { class: 'x-q', role: 'radiogroup', 'aria-label': 'Quality' },
+    ...VIDEO_QUALITIES.map((q) => {
+      const plan = planVideo(m, q, anyFx)
+      const est = estimateBytes(m, plan, secs, audio)
+      const on = s.videoQuality === q
+      const detail =
+        q !== 'original'
+          ? `${plan.width}×${plan.height}${plan.fps < fps - 0.01 ? ` · ${num(plan.fps)} fps` : ''} · ${fmtRate(plan.bitrate ?? 0)}`
+          : plan.copy
+            ? `${W}×${H} · the original, untouched`
+            : `${plan.width}×${plan.height} · effects drawn in at a high bitrate`
+      return h(
+        'button',
+        {
+          class: `x-qrow${on ? ' on' : ''}`,
+          role: 'radio',
+          'aria-checked': String(on),
+          onclick: () => {
+            set({ videoQuality: q })
+            renderExport()
+          },
+        },
+        h('i', { class: 'dot' }),
+        h('span', { class: 'what' }, h('span', { class: 'name' }, QUALITY_NAMES[q], q === 'original' ? h('em', {}, plan.copy ? 'No loss' : 'Best') : null), h('small', {}, detail)),
+        h('span', { class: 'est' }, est != null ? `≈ ${fmtBytes(est)}` : ''),
+      )
+    }),
+  )
+}
+
+function gifChoices(m: Media, items: Item[]) {
+  const { width: W, height: H, fps } = m.info
+  const short = Math.min(W, H)
+  const o = gifOptions(m)
+  const rates = gifRates(fps)
+  const sizes: [number, string, string][] = [
+    [0, 'Full', `${W}×${H}`],
+    ...GIF_SIZES.filter((p) => p < short).map((p): [number, string, string] => {
+      const d = gifSize(W, H, p)
+      return [p, `${p}p`, `${d.width}×${d.height}`]
+    }),
+  ]
+  const frames = items.reduce((a, it) => a + gifFrames(itemFrames(it) / player.fps, o.fps), 0)
+  const heavy = o.width * o.height * frames > 150e6
+  return h(
+    'div',
+    { class: 'x-gif' },
+    xseg('Size', 'gifSize', sizes, s.gifSize && s.gifSize < short ? s.gifSize : 0),
+    xseg(
+      'Frame rate',
+      'gifFps',
+      [[0, num(rates[0]), 'As smooth as the video, up to 50 fps'], ...rates.slice(1).map((r): [number, string] => [r, String(r)])],
+      s.gifFps && s.gifFps < rates[0] - 0.01 ? s.gifFps : 0,
+    ),
+    xseg('Colors', 'gifColors', GIF_COLORS.map((c): [number, string, string] => [c, String(c), c === 256 ? 'The most a GIF can hold' : 'Fewer colors, smaller file']), o.colors),
+    xseg('Dithering', 'gifDither', [[true, 'On', 'Smoother gradients, slightly bigger file'], [false, 'Off', 'Flat color bands, smaller file']], s.gifDither),
+    xseg('Loop', 'gifLoop', [[true, 'Forever'], [false, 'Once']], s.gifLoop),
+    h('div', { class: 'x-info' }, `${o.width}×${o.height} · ${num(o.fps)} fps · ${frames.toLocaleString()} frame${frames === 1 ? '' : 's'}`),
+    heavy ? h('div', { class: 'x-warn' }, 'That’s a big GIF: it can take a while and run to hundreds of MB. A smaller size or frame rate shrinks it fastest.') : null,
+  )
+}
+
+function renderSetup(st: NonNullable<typeof setup>) {
+  const m = st.media
+  const { width: W, height: H, fps } = m.info
+  const n = st.items.length
+  const frames = st.items.reduce((a, it) => a + itemFrames(it), 0)
+  const one = st.items[0]
+  exportDlg.classList.add('setup')
+  exportDlg.classList.remove('done', 'failed')
+  xIcon.className = 'x-icon'
+  xIcon.innerHTML = icon('export')
+  xTitle.textContent = 'Export'
+  xName.textContent = n > 1 ? `${n} clips` : (one.label ?? (one.whole ? 'Whole video' : 'Trimmed part'))
+  xSub.textContent = `${formatLength(frames, player.fps)} · ${W}×${H} · ${num(fps)} fps`
+  xOpts.replaceChildren(
+    xseg(null, 'exportAs', [['video', 'Video'], ['gif', 'GIF']], s.exportAs),
+    s.exportAs === 'gif' ? gifChoices(m, st.items) : videoChoices(m, st.items, frames / player.fps),
+  )
+  xClose.title = 'Close (Esc)'
+  xClose.setAttribute('aria-label', xClose.title)
+  xBtn.className = 'btn lg primary'
+  const asks = n > 1 ? !!pickers.showDirectoryPicker : !!pickers.showSaveFilePicker
+  xBtn.textContent = asks ? 'Export…' : 'Export'
+}
+
+function jobWhat(j: Job) {
+  const n = j.fx.length
+  const fxs = n ? `, with ${n === 1 ? 'the effect' : `${n} effects`}` : ''
+  if (j.gif) return `Making a ${j.gif.width}×${j.gif.height} GIF at ${num(j.gif.fps)} fps${fxs}`
+  const v = j.video!
+  if (v.copy) return 'Copying the original video, frame for frame'
+  if (v.quality === 'original') return `Burning in ${n === 1 ? 'the effect' : `${n} effects`} at the original resolution`
+  return `Re-encoding at ${v.width}×${v.height}${fxs}`
+}
+
 function renderExport() {
+  if (setup) return renderSetup(setup)
   const b = batch
   if (!b) return
+  exportDlg.classList.remove('setup')
+  xOpts.replaceChildren()
   const n = b.jobs.length
   const finished = b.done.length + b.failed.length
   if (finished < n) {
@@ -1557,9 +1758,7 @@ function renderExport() {
     xIcon.innerHTML = ''
     xTitle.textContent = n > 1 ? `Exporting ${finished + 1} of ${n}` : 'Exporting'
     xName.textContent = b.dest.kind === 'file' ? b.dest.handle.name : `${j.name}${j.ext}`
-    xSub.textContent = j.fx.length
-      ? `Burning in ${j.fx.length === 1 ? 'the effect' : `${j.fx.length} effects`} at the original resolution`
-      : 'Copying the original video, frame for frame'
+    xSub.textContent = jobWhat(j)
     const f = Math.min(1, (finished + b.p) / n)
     xFill.style.width = `${(f * 100).toFixed(1)}%`
     xPct.textContent = `${Math.floor(f * 100)}%`
@@ -1609,16 +1808,21 @@ async function runJob(b: Batch, job: Job) {
   let savedName = ''
   try {
     const { start, end } = await m.exactRange(job.range.first, job.range.last)
-    const exp = new ClipExport(m, {
-      start,
-      end,
-      audio: job.audio,
-      process: job.fx.length ? new FxFrames(job.fx, images, job.range.first, m.info.fps).process : undefined,
-      onProgress: (p) => {
-        b.p = p
-        if (batch === b) renderExport()
-      },
-    })
+    const first = job.range.first
+    const onProgress = (p: number) => {
+      b.p = p
+      if (batch === b) renderExport()
+    }
+    const exp = job.gif
+      ? new GifExport(m, { start, end, first, opts: job.gif, fx: job.fx, images, onProgress })
+      : new ClipExport(m, {
+          start,
+          end,
+          audio: job.audio,
+          plan: job.video!,
+          process: job.fx.length ? new FxFrames(job.fx, images, first, m.info.fps).process : undefined,
+          onProgress,
+        })
     job.exp = exp
     if (job.canceled) throw new ConversionCanceledError()
     const target: ClipTarget = {
@@ -1711,12 +1915,21 @@ let holdKey: string | null = null
 const STEP_KEYS: Record<string, 1 | -1> = { arrowleft: -1, arrowright: 1, ',': -1, '.': 1 }
 
 window.addEventListener('keydown', (e) => {
-  // The export dialog takes every key: Esc cancels or closes it, Enter closes it once done, nothing reaches the app.
+  // The export dialog takes every key: Esc closes or cancels it, Enter exports (or closes it once done), nothing
+  // reaches the app.
   if (dialogUp()) {
     const inDialog = exportDlg.contains(e.target as Node)
     if (e.key === 'Escape') dismissExport()
-    else if (e.key === 'Enter' && !inDialog && !exporting()) dismissExport()
-    else if (!inDialog && e.key !== 'Tab' && !e.ctrlKey && !e.metaKey) e.preventDefault()
+    else if (e.key === 'Enter' && !inDialog) {
+      if (setup) void confirmSetup()
+      else if (!exporting()) dismissExport()
+    } else if (setup && s.exportAs === 'video' && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+      // Up and down walk the quality list.
+      const i = VIDEO_QUALITIES.indexOf(s.videoQuality) + (e.key === 'ArrowUp' ? -1 : 1)
+      set({ videoQuality: VIDEO_QUALITIES[clamp(i, 0, VIDEO_QUALITIES.length - 1)] })
+      renderExport()
+      e.preventDefault()
+    } else if (!inDialog && e.key !== 'Tab' && !e.ctrlKey && !e.metaKey) e.preventDefault()
     return
   }
   const tag = (e.target as HTMLElement).tagName

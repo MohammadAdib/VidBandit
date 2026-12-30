@@ -1,4 +1,5 @@
 import type { Effect } from './effects'
+import type { VideoQuality } from './media'
 import type { TimeFormat } from './time'
 import type { Clip } from './timeline'
 
@@ -12,6 +13,16 @@ export interface Settings {
   timeFormat: TimeFormat
   thumbnails: boolean
   saveTo: 'downloads' | 'folder'
+  /** Export choices, kept from one export to the next. Out of the box: the original, untouched. */
+  exportAs: 'video' | 'gif'
+  videoQuality: VideoQuality
+  /** GIF shorter side in pixels; 0 keeps the video's own size. */
+  gifSize: number
+  /** GIF frames per second; 0 is as many as the video has (up to 50). */
+  gifFps: number
+  gifColors: number
+  gifDither: boolean
+  gifLoop: boolean
 }
 
 export const DEFAULTS: Settings = {
@@ -22,6 +33,13 @@ export const DEFAULTS: Settings = {
   timeFormat: 'timecode',
   thumbnails: true,
   saveTo: 'downloads',
+  exportAs: 'video',
+  videoQuality: 'original',
+  gifSize: 0,
+  gifFps: 0,
+  gifColors: 256,
+  gifDither: true,
+  gifLoop: true,
 }
 
 const STORE = 'vidbandit.settings.v1'

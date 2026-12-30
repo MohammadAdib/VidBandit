@@ -145,8 +145,8 @@ function shrink(src: CanvasImageSource, sx: number, sy: number, sw: number, sh: 
 }
 
 /**
- * Burns effects into decoded frames during an export, at the video's full size. Frames arrive in order, so the
- * source frame number is counted from the first one rather than trusted to the output timestamps.
+ * Burns effects into decoded frames during an export, at the frame's own size or at `size`. Frames arrive in order, so
+ * the source frame number is counted from the first one rather than trusted to the output timestamps.
  */
 export class FxFrames {
   private base = document.createElement('canvas')
@@ -158,16 +158,18 @@ export class FxFrames {
     private images: Images,
     private first: number,
     private fps: number,
+    private size?: { width: number; height: number },
   ) {}
 
   process = (sample: VideoSample) => {
-    const w = sample.displayWidth
-    const h = sample.displayHeight
+    const w = this.size?.width ?? sample.displayWidth
+    const h = this.size?.height ?? sample.displayHeight
     if (this.base.width !== w || this.base.height !== h) {
       this.base.width = this.out.width = w
       this.base.height = this.out.height = h
     }
     const b = this.base.getContext('2d')!
+    b.imageSmoothingQuality = 'high'
     sample.draw(b, 0, 0, w, h)
     if (this.t0 == null) this.t0 = sample.timestamp
     const frame = this.first + Math.round((sample.timestamp - this.t0) * this.fps)

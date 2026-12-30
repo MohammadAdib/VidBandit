@@ -29,6 +29,8 @@ export interface MediaInfo {
   start: number
   duration: number | null
   bitrate: number | null
+  /** Sound bitrate, for export size estimates. */
+  audioBitrate: number | null
   /** Average seconds between key frames, sampled near the start. */
   keyInterval: number | null
   audio: { codec: string; channels: number; sampleRate: number } | null
@@ -93,6 +95,12 @@ export class Media {
         if (ts.length > 1) keyInterval = (ts[ts.length - 1] - ts[0]) / (ts.length - 1)
       } catch { /* not critical */ }
 
+      let audioBitrate: number | null = null
+      try {
+        const a = audio ? await audio.computePacketStats(200) : null
+        if (a && isFinite(a.averageBitrate)) audioBitrate = a.averageBitrate
+      } catch { /* only used for estimates */ }
+
       const codec = video.codec
       const info: MediaInfo = {
         container: format.name,
@@ -104,6 +112,7 @@ export class Media {
         start,
         duration: await input.getDurationFromMetadata().catch(() => null),
         bitrate: isFinite(stats.averageBitrate) ? stats.averageBitrate : null,
+        audioBitrate,
         keyInterval,
         audio: audio ? { codec: audioName(audio.codec), channels: audio.numberOfChannels, sampleRate: audio.sampleRate } : null,
         canDecode: await video.canDecode().catch(() => false),
@@ -292,7 +301,8 @@ export interface ClipJob {
   start: number
   end: number
   audio: boolean
-  /** Burns effects into each frame. Without it the clip is a straight copy of the original packets. */
+  plan: VideoPlan
+  /** Burns effects into each frame. */
   process?: (sample: VideoSample) => CanvasImageSource
   onProgress?: (p: number) => void
 }
@@ -321,27 +331,91 @@ function copyFormat(media: Media): OutputFormat {
   return new MkvOutputFormat()
 }
 
-/** The file an export is written as: copies keep the source codec in `copyFormat`'s container, effect renders are MP4. */
-export function exportFormat(media: Media, effects: boolean): { ext: string; mime: string } {
-  const f = effects ? new Mp4OutputFormat() : copyFormat(media)
-  return { ext: f.fileExtension, mime: f.mimeType }
+// ------------------------------------------------------------------- export quality
+export type VideoQuality = 'original' | 'high' | 'medium' | 'small'
+export const VIDEO_QUALITIES: VideoQuality[] = ['original', 'high', 'medium', 'small']
+
+/** What an export at a given quality comes out as. */
+export interface VideoPlan {
+  quality: VideoQuality
+  /** A straight copy of the original packets: nothing decoded or re-encoded, so nothing lost. */
+  copy: boolean
+  width: number
+  height: number
+  fps: number
+  /** Video bitrate of a re-encode; null for a copy. */
+  bitrate: number | null
+  ext: string
+  mime: string
 }
 
 /**
- * Re-encoding settings that don't cost quality: full resolution, the source's codec where the browser can encode it,
- * and a bitrate well above the original's.
+ * Smaller presets cap the shorter side and frame rate, and aim for a bitrate per pixel, but never above a share of what
+ * the original spends on the same pixels, so "smaller" always is.
  */
-async function renderTarget(media: Media) {
-  const { width, height, fps, bitrate: src } = media.info
-  const bitrate = Math.round(Math.min(200e6, Math.max(6e6, (src ?? 0) * 1.6, width * height * fps * 0.16)))
+const PRESETS = {
+  high: { short: Infinity, fps: Infinity, bpp: 0.1, share: 0.8 },
+  medium: { short: 1080, fps: Infinity, bpp: 0.05, share: 0.55 },
+  small: { short: 720, fps: 30, bpp: 0.05, share: 0.35 },
+}
+
+/** Encoders want even sizes; rounding down keeps it from ever upscaling. */
+const even = (v: number) => Math.max(2, v - (v % 2))
+
+/** Shrinks w×h so its shorter side is at most `short`, to even numbers. */
+export function fitEven(w: number, h: number, short: number) {
+  const k = Math.min(1, short / Math.min(w, h))
+  return { width: even(Math.round(w * k)), height: even(Math.round(h * k)) }
+}
+
+export function planVideo(media: Media, quality: VideoQuality, effects: boolean): VideoPlan {
+  const { width: W, height: H, fps, bitrate: src } = media.info
+  if (quality === 'original') {
+    if (!effects) {
+      const f = copyFormat(media)
+      return { quality, copy: true, width: W, height: H, fps, bitrate: null, ext: f.fileExtension, mime: f.mimeType }
+    }
+    // Effects have to be drawn into the picture, so it's re-encoded at full size, well above the original bitrate.
+    const { width, height } = fitEven(W, H, Infinity)
+    const bitrate = Math.round(Math.min(200e6, Math.max(6e6, (src ?? 0) * 1.6, width * height * fps * 0.16)))
+    return { quality, copy: false, width, height, fps, bitrate, ext: '.mp4', mime: 'video/mp4' }
+  }
+  const p = PRESETS[quality]
+  const { width, height } = fitEven(W, H, p.short)
+  // Halve high frame rates so motion stays even (60 → 30, 50 → 25).
+  let rate = fps
+  while (rate > p.fps + 0.5) rate /= 2
+  if (rate < 20) rate = Math.min(fps, p.fps)
+  const pixels = width * height * rate
+  let bitrate = p.bpp * pixels
+  if (src) bitrate = Math.min(bitrate, src * ((width * height) / (W * H)) * (rate / fps) * p.share)
+  bitrate = Math.round(Math.max(bitrate, 0.015 * pixels, 250e3))
+  return { quality, copy: false, width, height, fps: rate, bitrate, ext: '.mp4', mime: 'video/mp4' }
+}
+
+/** Roughly how big an export will be: the bitrate it's aiming for (or the original's, for a copy) times its length. */
+export function estimateBytes(media: Media, plan: VideoPlan, seconds: number, audio: boolean): number | null {
+  const v = plan.copy ? media.info.bitrate : plan.bitrate
+  if (v == null) return null
+  return ((v + (audio ? (media.info.audioBitrate ?? 0) : 0)) * seconds) / 8
+}
+
+/**
+ * Picks a codec the browser can encode at the plan's size. Original quality keeps the source codec where it can;
+ * smaller presets go for H.264, which plays everywhere.
+ */
+async function pickEncoder(media: Media, plan: VideoPlan) {
+  const { width, height } = plan
+  const bitrate = plan.bitrate ?? 8e6
   const mp4 = new Mp4OutputFormat().getSupportedVideoCodecs()
-  const order = [media.video.codec, 'avc', 'hevc', 'vp9', 'av1'].filter((c, i, a): c is VideoCodec => !!c && a.indexOf(c) === i && mp4.includes(c as VideoCodec))
+  const prefer = plan.quality === 'original' ? [media.video.codec, 'avc', 'hevc', 'vp9', 'av1'] : ['avc', 'hevc', 'vp9', 'av1']
+  const order = prefer.filter((c, i, a): c is VideoCodec => !!c && a.indexOf(c) === i && mp4.includes(c as VideoCodec))
   for (const codec of order) {
-    for (const b of [bitrate, Math.round(bitrate * 0.6)]) {
+    for (const b of plan.quality === 'original' ? [bitrate, Math.round(bitrate * 0.6)] : [bitrate]) {
       if (await canEncodeVideo(codec, { width, height, bitrate: b }).catch(() => false)) return { codec, bitrate: b }
     }
   }
-  throw new Error(`This browser can't encode ${width}×${height} video, so effects can't be burned in here. Try Chrome or Edge.`)
+  throw new Error(`This browser can't encode ${width}×${height} video. Try Chrome or Edge.`)
 }
 
 export class ClipExport {
@@ -357,7 +431,8 @@ export class ClipExport {
 
   async run(target: ClipTarget): Promise<ClipResult> {
     const { media, job } = this
-    const render = job.process ? await renderTarget(media) : null
+    const { plan } = job
+    const render = plan.copy && !job.process ? null : await pickEncoder(media, plan)
     const baseFormat = render ? new Mp4OutputFormat() : copyFormat(media)
     const ext = baseFormat.fileExtension
     const mime = baseFormat.mimeType
@@ -392,14 +467,25 @@ export class ClipExport {
     }
 
     const output = new Output({ format, target: tgt })
-    const { width, height } = media.info
+    const { width, height, fps } = media.info
+    const resize = plan.width !== width || plan.height !== height
     const conversion = await Conversion.init({
       input: media.input,
       output,
       tracks: 'primary',
       trim: { start: job.start, end: job.end },
       video: render
-        ? { process: job.process, processedWidth: width, processedHeight: height, codec: render.codec, bitrate: render.bitrate, forceTranscode: true }
+        ? {
+            ...(resize ? { width: plan.width, height: plan.height, fit: 'fill' as const } : {}),
+            frameRate: plan.fps < fps - 0.01 ? plan.fps : undefined,
+            // Frames reach process() already resized, so effects are drawn at the output size.
+            process: job.process,
+            processedWidth: job.process ? plan.width : undefined,
+            processedHeight: job.process ? plan.height : undefined,
+            codec: render.codec,
+            bitrate: render.bitrate,
+            forceTranscode: true,
+          }
         : {},
       // Sound is always copied untouched when there is any.
       audio: job.audio ? {} : { discard: true },
