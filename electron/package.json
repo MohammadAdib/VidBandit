@@ -1,7 +1,7 @@
 {
   "name": "vidbandit-desktop",
   "productName": "VidBandit",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Frame-accurate video player for grabbing clips, GIFs and stills out of long footage",
   "author": "Mohammad Adib",
   "homepage": "https://mohammadadib.github.io/VidBandit/",
