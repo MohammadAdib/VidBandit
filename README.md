@@ -92,7 +92,7 @@ Only the parts of a file being shown are read, so a 3-hour recording opens as qu
 
 - **Speed:** a 2-hour, 900 MB video opens in about a third of a second, and a 5-second clip from it is saved in about 35 ms.
   Re-encodes and effects run on the GPU: 8 seconds of 1080p60 becomes a 720p clip in 1.7 s, or a 480p GIF in 1.4 s, measured
-  in Chrome on a laptop with Intel Arc graphics
+  in Chrome on a laptop with Intel Arc graphics. Export all saves two clips at a time
 - **Timeline:** zoom smoothly from the whole video down to single frames, around the playhead (or the pointer, with
   `Shift`). Middle-drag pans. A filmstrip, snapping and a hover readout
 - **Trim:** a handle at each end of the timeline. Click one, or press `[` / `]`, and `←` `→` move it a frame at a time.

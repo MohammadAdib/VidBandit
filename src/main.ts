@@ -1395,15 +1395,20 @@ async function writableFolder(): Promise<FileSystemDirectoryHandle | null> {
   return null
 }
 
-async function uniqueName(dir: FileSystemDirectoryHandle, name: string) {
+/** A name not yet in the folder. `taken` holds names that clips being written alongside have already claimed. */
+async function uniqueName(dir: FileSystemDirectoryHandle, name: string, taken = new Set<string>()) {
   const dot = name.lastIndexOf('.')
   const stem = dot > 0 ? name.slice(0, dot) : name
   const ext = dot > 0 ? name.slice(dot) : ''
   for (let i = 0; i < 500; i++) {
     const n = i ? `${stem} (${i})${ext}` : name
+    if (taken.has(n)) continue
     try {
       await dir.getFileHandle(n)
     } catch {
+      // Checked again after the wait: the clip alongside may have claimed it meanwhile.
+      if (taken.has(n)) continue
+      taken.add(n)
       return n
     }
   }
@@ -1472,16 +1477,20 @@ interface Job {
   gif: GifOptions | null
   exp: { cancel(): void } | null
   canceled: boolean
+  /** Being written now, and how far along, 0..1. */
+  running: boolean
+  p: number
 }
 
 /** One press of Export (or Export all): the dialog follows it from the first file to the last. */
 interface Batch {
   jobs: Job[]
   dest: Dest
-  done: { name: string; bytes: number }[]
-  failed: { name: string; why: string }[]
-  /** Progress of the file being written, 0..1. */
-  p: number
+  /** What was saved and what wasn't; `i` is the job's place in the batch, as clips can finish out of order. */
+  done: { name: string; bytes: number; i: number }[]
+  failed: { name: string; why: string; i: number }[]
+  /** File names claimed in the folder so far. */
+  names: Set<string>
   t0: number
   t1: number
   canceled: boolean
@@ -1538,7 +1547,7 @@ function makeJob(m: Media, it: Item, audio: boolean): Job {
     : it.whole
       ? safe(baseName())
       : `${safe(baseName())}_${stamp(r.first, player.fps)}-${stamp(r.last, player.fps)}`
-  const base = { range: { ...r }, fx: used, exp: null, canceled: false }
+  const base = { range: { ...r }, fx: used, exp: null, canceled: false, running: false, p: 0 }
   if (s.exportAs === 'gif') return { ...base, name: stem, ext: '.gif', mime: 'image/gif', audio: false, video: null, gif: gifOptions(m) }
   const plan = planVideo(m, s.videoQuality, used.length > 0)
   let name = `${stem}${plan.quality === 'original' ? '' : `_${plan.quality}`}${!audio && m.audio ? '_muted' : ''}`
@@ -1595,7 +1604,7 @@ async function confirmSetup() {
   if (setup !== st || media !== m) return
   if (dest.kind !== 'download') lastSaved = dest.handle
   setup = null
-  const b: Batch = { jobs, dest, done: [], failed: [], p: 0, t0: performance.now(), t1: 0, canceled: false }
+  const b: Batch = { jobs, dest, done: [], failed: [], names: new Set(), t0: performance.now(), t1: 0, canceled: false }
   batch = b
   renderExport()
   void runBatch(b)
@@ -1821,14 +1830,18 @@ function renderExport() {
   const n = b.jobs.length
   const finished = b.done.length + b.failed.length
   if (finished < n) {
-    const j = b.jobs[finished]
+    // Usually two at once; before the first starts, the first.
+    const running = b.jobs.filter((j) => j.running)
+    const now = running.length ? running : [b.jobs[Math.min(finished, n - 1)]]
+    const j = now[0]
     exportDlg.classList.remove('done', 'failed')
     xIcon.className = 'x-icon spinner sm'
     xIcon.innerHTML = ''
-    xTitle.textContent = n > 1 ? `Exporting ${finished + 1} of ${n}` : 'Exporting'
-    xName.textContent = b.dest.kind === 'file' ? b.dest.handle.name : `${j.name}${j.ext}`
+    xTitle.textContent = n > 1 ? `Exporting ${now.map((r) => b.jobs.indexOf(r) + 1).join(' and ')} of ${n}` : 'Exporting'
+    if (b.dest.kind === 'file') xName.textContent = b.dest.handle.name
+    else xName.replaceChildren(...now.map((r) => h('div', {}, `${r.name}${r.ext}`)))
     xSub.textContent = jobWhat(j)
-    const f = Math.min(1, (finished + b.p) / n)
+    const f = Math.min(1, (finished + running.reduce((a, r) => a + r.p, 0)) / n)
     xFill.style.width = `${(f * 100).toFixed(1)}%`
     xPct.textContent = `${Math.floor(f * 100)}%`
     const secs = (performance.now() - b.t0) / 1000
@@ -1851,9 +1864,10 @@ function renderExport() {
   xName.textContent = ''
   const place = where(b.dest)
   xSub.textContent = ok ? `${place ? `Saved to ${place} · ` : ''}took ${fmtTook(b.t1 - b.t0)}` : ''
+  const order = <T extends { i: number }>(list: T[]) => [...list].sort((a, c) => a.i - c.i)
   xList.replaceChildren(
-    ...b.done.map((d) => h('div', { class: 'x-row' }, h('span', { class: 'n', title: d.name }, d.name), h('span', { class: 'b' }, fmtBytes(d.bytes)))),
-    ...b.failed.map((d) => h('div', { class: 'x-row bad' }, h('span', { class: 'n', title: d.name }, d.name), h('span', { class: 'why' }, d.why))),
+    ...order(b.done).map((d) => h('div', { class: 'x-row' }, h('span', { class: 'n', title: d.name }, d.name), h('span', { class: 'b' }, fmtBytes(d.bytes)))),
+    ...order(b.failed).map((d) => h('div', { class: 'x-row bad' }, h('span', { class: 'n', title: d.name }, d.name), h('span', { class: 'why' }, d.why))),
   )
   xClose.title = 'Close (Esc)'
   xClose.setAttribute('aria-label', xClose.title)
@@ -1861,66 +1875,91 @@ function renderExport() {
   xBtn.textContent = 'Done'
 }
 
+/**
+ * Video clips are written two at a time: the graphics card has room for a second encode, and one clip's drawing
+ * overlaps the other's encoding, about 10% faster than one by one (a third adds nothing). GIFs go one at a time, as
+ * each already keeps every core busy.
+ */
 async function runBatch(b: Batch) {
-  for (const job of b.jobs) {
-    if (b.canceled) return
-    await runJob(b, job)
-    if (batch === b) renderExport()
+  let next = 0
+  const lane = async () => {
+    while (!b.canceled && next < b.jobs.length) {
+      await runJob(b, b.jobs[next++])
+      if (batch === b) renderExport()
+    }
   }
+  await Promise.all(Array.from({ length: b.jobs[0]?.gif ? 1 : 2 }, lane))
 }
 
 async function runJob(b: Batch, job: Job) {
   const m = media
   if (!m || job.canceled) return
-  b.p = 0
+  const i = b.jobs.indexOf(job)
+  job.running = true
+  job.p = 0
   let written = null as FileSystemFileHandle | null
   let savedName = ''
   try {
     const { start, end } = await m.exactRange(job.range.first, job.range.last)
     const first = job.range.first
     const onProgress = (p: number) => {
-      b.p = p
+      job.p = p
       if (batch === b) renderExport()
     }
-    const exp = job.gif
-      ? new GifExport(m, { start, end, first, opts: job.gif, fx: job.fx, images, onProgress })
-      : new ClipExport(m, {
-          start,
-          end,
-          audio: job.audio,
-          plan: job.video!,
-          // Drawn at the output size: frames arrive full size and are shrunk as they're drawn.
-          process: job.fx.length ? new FxFrames(job.fx, images, first, m.info.fps, { width: job.video!.width, height: job.video!.height }).process : undefined,
-          onProgress,
-        })
+    const clip = (gpu: boolean) =>
+      new ClipExport(m, {
+        start,
+        end,
+        audio: job.audio,
+        plan: job.video!,
+        gpu,
+        // Drawn at the output size: frames arrive full size and are shrunk as they're drawn.
+        process: job.fx.length ? new FxFrames(job.fx, images, first, m.info.fps, { width: job.video!.width, height: job.video!.height }).process : undefined,
+        onProgress,
+      })
+    let exp = job.gif ? new GifExport(m, { start, end, first, opts: job.gif, fx: job.fx, images, onProgress }) : clip(true)
     job.exp = exp
     if (job.canceled) throw new ConversionCanceledError()
     const target: ClipTarget = {
       open: async (ext) => {
+        // A retry writes over the file the first try started.
+        if (written) return written.createWritable()
         if (b.dest.kind === 'file') written = b.dest.handle
         else if (b.dest.kind === 'dir') {
-          savedName = await uniqueName(b.dest.handle, `${job.name}${ext}`)
+          savedName = await uniqueName(b.dest.handle, `${job.name}${ext}`, b.names)
           written = await b.dest.handle.getFileHandle(savedName, { create: true })
         } else return null
         savedName = written.name
         return written.createWritable()
       },
     }
-    const res = await exp.run(target)
+    let res
+    try {
+      res = await exp.run(target)
+    } catch (e) {
+      // The graphics card can turn an encode down partway (a driver hiccup, too many at once): one more try, with the
+      // browser choosing how.
+      if (!(exp instanceof ClipExport && exp.usedGpu) || job.canceled || e instanceof ConversionCanceledError) throw e
+      console.warn('Export on the graphics card failed; trying again without asking for it', e)
+      job.p = 0
+      exp = job.exp = clip(false)
+      res = await exp.run(target)
+    }
     if (job.canceled) throw new ConversionCanceledError()
     if (res.blob) {
       savedName = `${job.name}${res.ext}`
       download(res.blob, savedName)
     }
-    b.done.push({ name: savedName, bytes: res.bytes })
+    b.done.push({ name: savedName, bytes: res.bytes, i })
   } catch (e) {
     // Don't leave an empty or half-written file where the user asked for a clip.
     if (written) await removeFile(b.dest, written)
     if (e instanceof ConversionCanceledError || job.canceled) return
     console.error(e)
-    b.failed.push({ name: savedName || `${job.name}${job.ext}`, why: (e as Error).message || 'Something went wrong' })
+    b.failed.push({ name: savedName || `${job.name}${job.ext}`, why: (e as Error).message || 'Something went wrong', i })
   } finally {
-    b.p = 0
+    job.running = false
+    job.p = 0
   }
 }
 

@@ -502,6 +502,8 @@ body:not(.has-media) .needs-media { display: none !important; }
 .xmodal.done.failed .x-icon { background: rgba(236,72,153,.18); color: #f472b6; }
 .x-name { font-weight: 650; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .x-name:empty { display: none; }
+/* Two clips being written at once: a line each. */
+.x-name > div { overflow: hidden; text-overflow: ellipsis; }
 .x-sub { color: var(--muted); font-size: 12.5px; margin-top: 3px; }
 .x-sub:empty { display: none; }
 .x-progress { margin-top: 16px; }

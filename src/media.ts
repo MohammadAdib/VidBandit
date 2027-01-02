@@ -73,6 +73,17 @@ export class Media {
     this.packets = new EncodedPacketSink(video)
   }
 
+  private gpuDecode?: Promise<boolean>
+  /** Whether the graphics card itself can decode this video, rather than the browser doing it in software. */
+  canDecodeOnGpu(): Promise<boolean> {
+    return (this.gpuDecode ??= (async () => {
+      if (typeof VideoDecoder === 'undefined') return false
+      const config = await this.video.getDecoderConfig()
+      if (!config) return false
+      return !!(await VideoDecoder.isConfigSupported({ ...config, hardwareAcceleration: 'prefer-hardware' })).supported
+    })().catch(() => false))
+  }
+
   static async open(src: Blob | string): Promise<Media | null> {
     const source = typeof src === 'string' ? new UrlSource(src, { getRetryDelay: () => null }) : new BlobSource(src)
     const input = new Input({ source, formats: ALL_FORMATS })
@@ -305,6 +316,8 @@ export interface ClipJob {
   end: number
   audio: boolean
   plan: VideoPlan
+  /** Ask for the graphics card's decoder and encoder where it has them (the default). Off for a retry after it failed. */
+  gpu?: boolean
   /** Draws each frame with its effects, at the plan's size. */
   process?: (sample: VideoSample) => HTMLCanvasElement
   onProgress?: (p: number) => void
@@ -406,8 +419,11 @@ export function estimateBytes(media: Media, plan: VideoPlan, seconds: number, au
 /**
  * Picks a codec the browser can encode at the plan's size. Original quality keeps the source codec where it can;
  * smaller presets go for H.264, which plays everywhere.
+ *
+ * Where the graphics card can both decode the source and encode the result, it's asked for outright: left to choose,
+ * the browser is measurably slower, and can settle on software.
  */
-async function pickEncoder(media: Media, plan: VideoPlan) {
+async function pickEncoder(media: Media, plan: VideoPlan, gpu: boolean) {
   const { width, height } = plan
   const bitrate = plan.bitrate ?? 8e6
   const mp4 = new Mp4OutputFormat().getSupportedVideoCodecs()
@@ -415,7 +431,12 @@ async function pickEncoder(media: Media, plan: VideoPlan) {
   const order = prefer.filter((c, i, a): c is VideoCodec => !!c && a.indexOf(c) === i && mp4.includes(c as VideoCodec))
   for (const codec of order) {
     for (const b of plan.quality === 'original' ? [bitrate, Math.round(bitrate * 0.6)] : [bitrate]) {
-      if (await canEncodeVideo(codec, { width, height, bitrate: b }).catch(() => false)) return { codec, bitrate: b }
+      if (!(await canEncodeVideo(codec, { width, height, bitrate: b }).catch(() => false))) continue
+      const hardware =
+        gpu &&
+        (await canEncodeVideo(codec, { width, height, bitrate: b, hardwareAcceleration: 'prefer-hardware' }).catch(() => false)) &&
+        (await media.canDecodeOnGpu())
+      return { codec, bitrate: b, accel: hardware ? ('prefer-hardware' as const) : ('no-preference' as const) }
     }
   }
   throw new Error(`This browser can't encode ${width}×${height} video. Try Chrome or Edge.`)
@@ -424,6 +445,8 @@ async function pickEncoder(media: Media, plan: VideoPlan) {
 export class ClipExport {
   private conversion: Conversion | null = null
   private canceled = false
+  /** Whether this export asked for the graphics card, so a failure is worth one more try without it. */
+  usedGpu = false
 
   constructor(private media: Media, private job: ClipJob) {}
 
@@ -435,7 +458,8 @@ export class ClipExport {
   async run(target: ClipTarget): Promise<ClipResult> {
     const { media, job } = this
     const { plan } = job
-    const render = plan.copy && !job.process ? null : await pickEncoder(media, plan)
+    const render = plan.copy && !job.process ? null : await pickEncoder(media, plan, job.gpu ?? true)
+    this.usedGpu = render?.accel === 'prefer-hardware'
     const baseFormat = render ? new Mp4OutputFormat() : copyFormat(media)
     const ext = baseFormat.fileExtension
     const mime = baseFormat.mimeType
@@ -496,6 +520,7 @@ export class ClipExport {
               processedHeight: process ? plan.height : undefined,
               codec: render.codec,
               bitrate: render.bitrate,
+              hardwareAcceleration: render.accel,
               forceTranscode: true,
             }
           : {},
